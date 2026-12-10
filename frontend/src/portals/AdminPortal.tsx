@@ -65,10 +65,20 @@ interface AdminDashboard {
 }
 
 export function AdminPortal({ onBack }: { onBack: () => void }) {
-  const [stage, setStage] = useState<'login' | 'mfa' | 'dashboard'>('login');
+  const [stage, setStage] = useState<'login' | 'initial_setup' | 'mfa' | 'dashboard'>('login');
   const [tab, setTab] = useState<'overview' | 'incidents' | 'operations' | 'users' | 'audit'>('overview');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [initialSetupAvailable, setInitialSetupAvailable] = useState(false);
+  const [setupForm, setSetupForm] = useState({
+    adminId: '',
+    email: '',
+    phone: '',
+    bootstrapSecret: '',
+    newPassword: '',
+    confirmPassword: '',
+  });
+  const [provisionedMfaSecret, setProvisionedMfaSecret] = useState<string | null>(null);
   const [totpCode, setTotpCode] = useState('');
   const [dashboard, setDashboard] = useState<AdminDashboard | null>(null);
   const [incidents, setIncidents] = useState<
@@ -137,6 +147,10 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
   }
 
   useEffect(() => {
+    apiRequest<{ initialSetupAvailable: boolean }>('/api/auth/admin/setup-status')
+      .then((s) => setInitialSetupAvailable(s.initialSetupAvailable))
+      .catch(() => setInitialSetupAvailable(false));
+
     apiRequest<{ role: string; mfaVerified: boolean }>('/api/auth/me')
       .then((me) => {
         if (me.role === 'admin' && me.mfaVerified) loadDashboard();
@@ -306,6 +320,48 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
     }
   }
 
+  async function handleInitialAdminSetup(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setInfo(null);
+    if (setupForm.newPassword !== setupForm.confirmPassword) {
+      setError('Password and confirmation do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ adminId: string; mfaSecret: string }>('/api/auth/admin/initial-setup', {
+        method: 'POST',
+        body: {
+          adminId: setupForm.adminId,
+          email: setupForm.email,
+          phone: setupForm.phone.trim() || undefined,
+          bootstrapSecret: setupForm.bootstrapSecret,
+          newPassword: setupForm.newPassword,
+          confirmPassword: setupForm.confirmPassword,
+        },
+      });
+      setInitialSetupAvailable(false);
+      setProvisionedMfaSecret(res.mfaSecret);
+      setIdentifier(res.adminId);
+      setPassword('');
+      setSetupForm({
+        adminId: '',
+        email: '',
+        phone: '',
+        bootstrapSecret: '',
+        newPassword: '',
+        confirmPassword: '',
+      });
+      setStage('login');
+      setInfo('Initial administrator created and initial setup permanently disabled. Sign in below.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Initial administrator setup failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleLogout() {
     await apiRequest('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
     setCsrfToken(null);
@@ -338,9 +394,15 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
           <p className="mb-5 text-xs text-stone-500">
             Governance access only. Administrators cannot read question papers or bypass trustee quorum.
           </p>
+          {provisionedMfaSecret && (
+            <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+              <strong>Save your Authenticator TOTP Secret now:</strong>{' '}
+              <span className="font-mono font-bold">{provisionedMfaSecret}</span>
+            </div>
+          )}
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-stone-700">Admin Username</label>
+              <label className="mb-1.5 block text-xs font-medium text-stone-700">Administrator ID</label>
               <input
                 type="text"
                 required
@@ -368,6 +430,115 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
               Continue to Authenticator MFA
             </button>
           </form>
+          {initialSetupAvailable && (
+            <div className="mt-4 border-t border-stone-100 pt-4 text-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setInfo(null);
+                  setStage('initial_setup');
+                }}
+                className="text-xs font-medium text-stone-700 underline underline-offset-4 hover:text-stone-900"
+              >
+                First time here? Set up initial administrator
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {stage === 'initial_setup' && initialSetupAvailable && (
+        <div className="mx-auto max-w-md rounded-2xl border border-stone-200 bg-white p-6">
+          <h1 className="mb-1 text-lg font-semibold">Initial Administrator Setup</h1>
+          <p className="mb-5 text-xs text-stone-500">
+            One-time setup protected by the server bootstrap secret. Disabled permanently once completed.
+          </p>
+          <form onSubmit={handleInitialAdminSetup} className="space-y-3.5">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">Administrator ID</label>
+              <input
+                type="text"
+                required
+                value={setupForm.adminId}
+                onChange={(e) => setSetupForm({ ...setupForm, adminId: e.target.value })}
+                placeholder="admin.root"
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">Registered Email</label>
+              <input
+                type="email"
+                required
+                value={setupForm.email}
+                onChange={(e) => setSetupForm({ ...setupForm, email: e.target.value })}
+                placeholder="admin@institution.edu"
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">Mobile Number (Optional, E.164)</label>
+              <input
+                type="text"
+                value={setupForm.phone}
+                onChange={(e) => setSetupForm({ ...setupForm, phone: e.target.value })}
+                placeholder="+919900000001"
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">Server Bootstrap Secret</label>
+              <input
+                type="password"
+                required
+                value={setupForm.bootstrapSecret}
+                onChange={(e) => setSetupForm({ ...setupForm, bootstrapSecret: e.target.value })}
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 font-mono text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">Password (min 10 chars)</label>
+              <input
+                type="password"
+                required
+                minLength={10}
+                value={setupForm.newPassword}
+                onChange={(e) => setSetupForm({ ...setupForm, newPassword: e.target.value })}
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">Confirm Password</label>
+              <input
+                type="password"
+                required
+                minLength={10}
+                value={setupForm.confirmPassword}
+                onChange={(e) => setSetupForm({ ...setupForm, confirmPassword: e.target.value })}
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full rounded-lg bg-stone-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+            >
+              {busy ? 'Creating Administrator...' : 'Complete Initial Setup'}
+            </button>
+          </form>
+          <div className="mt-4 border-t border-stone-100 pt-4 text-center">
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                setStage('login');
+              }}
+              className="text-xs font-medium text-stone-600 hover:text-stone-900"
+            >
+              Back to Administrator Sign In
+            </button>
+          </div>
         </div>
       )}
 

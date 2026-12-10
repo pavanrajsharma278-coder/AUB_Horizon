@@ -23,9 +23,11 @@ export interface UserRow {
   role: UserRole;
   username: string;
   full_name: string;
+  email?: string | null;
   phone_e164: string;
   phone_verified: number;
   password_hash: string;
+  password_setup_required?: number;
   mfa_secret_enc: string | null;
   mfa_enabled: number;
   centre_id: string | null;
@@ -129,6 +131,21 @@ export class AuthService {
       throw Object.assign(new Error('Account temporarily locked due to repeated failed attempts.'), {
         statusCode: 423,
       });
+    }
+
+    if (user.password_setup_required === 1 || user.password_hash === '!PENDING_SETUP!') {
+      this.audit.record({
+        actorUserId: user.id,
+        actorRole: user.role,
+        centreId: user.centre_id,
+        action: 'auth.login',
+        result: 'denied',
+        metadata: { reason: 'password_setup_required', ip: ipAddress },
+      });
+      throw Object.assign(
+        new Error('First-time password setup required. Please complete password setup first.'),
+        { statusCode: 403 }
+      );
     }
 
     const passwordOk = await verifyPassword(user.password_hash, password);
@@ -604,6 +621,353 @@ export class AuthService {
       .prepare('UPDATE users SET mfa_secret_enc = ?, mfa_enabled = 1, updated_at = ? WHERE id = ?')
       .run(enc, new Date().toISOString(), userId);
     return setup;
+  }
+
+  private hashSetupToken(rawToken: string): string {
+    return crypto.createHmac('sha256', this.config.otpHmacSecret).update(rawToken).digest('hex');
+  }
+
+  issuePasswordSetupToken(params: {
+    userId: string;
+    role: 'conductor' | 'trustee';
+    ttlMinutes?: number;
+    issuedBy: string;
+  }): { setupCode: string; expiresAt: string; username: string; role: 'conductor' | 'trustee' } {
+    const user = this.db
+      .prepare("SELECT id, username, role, status FROM users WHERE id = ? AND role = ? AND status = 'active'")
+      .get(params.userId, params.role) as
+      | { id: string; username: string; role: 'conductor' | 'trustee'; status: string }
+      | undefined;
+
+    if (!user) {
+      throw Object.assign(new Error(`Active ${params.role} account not found.`), { statusCode: 404 });
+    }
+
+    const ttlMinutes = Math.max(5, Math.min(10080, params.ttlMinutes ?? 1440));
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const expiresAt = new Date(now.getTime() + ttlMinutes * 60 * 1000).toISOString();
+    const setupCode = crypto.randomBytes(12).toString('base64url');
+    const tokenHash = this.hashSetupToken(setupCode);
+
+    runInTransaction(this.db, () => {
+      this.db
+        .prepare('UPDATE password_setup_tokens SET used_at = ? WHERE user_id = ? AND role = ? AND used_at IS NULL')
+        .run(nowIso, user.id, params.role);
+
+      this.db
+        .prepare(
+          `INSERT INTO password_setup_tokens (
+            id, user_id, role, token_hash, expires_at, used_at, failed_attempts, max_attempts, issued_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, NULL, 0, 5, ?, ?)`
+        )
+        .run(crypto.randomUUID(), user.id, params.role, tokenHash, expiresAt, params.issuedBy, nowIso);
+
+      this.audit.record({
+        actorUserId: params.issuedBy,
+        actorRole: 'admin',
+        action: 'account.setup_token_issued',
+        result: 'success',
+        metadata: { targetUserId: user.id, targetRole: params.role, username: user.username, expiresAt },
+      });
+    });
+
+    return { setupCode, expiresAt, username: user.username, role: params.role };
+  }
+
+  async completeFirstTimePasswordSetup(params: {
+    role: 'conductor' | 'trustee';
+    identifier: string;
+    setupCode: string;
+    newPassword: string;
+    confirmPassword: string;
+    ipAddress: string;
+    now?: Date;
+  }): Promise<{ username: string; role: 'conductor' | 'trustee' }> {
+    if (params.newPassword !== params.confirmPassword) {
+      throw Object.assign(new Error('Password and confirmation do not match.'), { statusCode: 400 });
+    }
+    if (params.newPassword.length < 10) {
+      throw Object.assign(new Error('Password must be at least 10 characters long.'), { statusCode: 400 });
+    }
+
+    const trimmedId = params.identifier.trim();
+    const user = this.db
+      .prepare('SELECT * FROM users WHERE username = ? AND role = ?')
+      .get(trimmedId, params.role) as UserRow | undefined;
+
+    if (!user || user.status !== 'active') {
+      this.audit.record({
+        actorRole: params.role,
+        action: `${params.role}.password_setup`,
+        result: 'denied',
+        metadata: { reason: 'unregistered_or_inactive_account', ip: params.ipAddress },
+      });
+      throw Object.assign(
+        new Error(`Unauthorized: no active pre-registered ${params.role} account matches that ID.`),
+        { statusCode: 403 }
+      );
+    }
+
+    if (params.role === 'trustee') {
+      const trustee = this.db
+        .prepare('SELECT id, status FROM trustees WHERE user_id = ?')
+        .get(user.id) as { id: string; status: string } | undefined;
+      if (!trustee || trustee.status !== 'active') {
+        throw Object.assign(new Error('Trustee authorization is suspended or unregistered.'), { statusCode: 403 });
+      }
+    }
+
+    const passwordHash = await hashPassword(params.newPassword);
+    const nowIso = (params.now ?? new Date()).toISOString();
+    const submittedHash = this.hashSetupToken(params.setupCode.trim());
+
+    const txOutcome = runInTransaction(
+      this.db,
+      (): { ok: true } | { ok: false; statusCode: number; message: string } => {
+        const tokenRow = this.db
+          .prepare(
+            `SELECT id, token_hash, expires_at, used_at, failed_attempts, max_attempts
+             FROM password_setup_tokens
+             WHERE user_id = ? AND role = ? AND used_at IS NULL
+             ORDER BY created_at DESC LIMIT 1`
+          )
+          .get(user.id, params.role) as
+          | {
+              id: string;
+              token_hash: string;
+              expires_at: string;
+              used_at: string | null;
+              failed_attempts: number;
+              max_attempts: number;
+            }
+          | undefined;
+
+        if (!tokenRow) {
+          this.audit.record({
+            actorUserId: user.id,
+            actorRole: params.role,
+            action: `${params.role}.password_setup`,
+            result: 'denied',
+            metadata: { reason: 'no_active_setup_token', ip: params.ipAddress },
+          });
+          return {
+            ok: false,
+            statusCode: 401,
+            message: 'No active setup code found for this account, or setup was already completed.',
+          };
+        }
+
+        if (tokenRow.expires_at <= nowIso) {
+          this.db.prepare('UPDATE password_setup_tokens SET used_at = ? WHERE id = ?').run(nowIso, tokenRow.id);
+          this.audit.record({
+            actorUserId: user.id,
+            actorRole: params.role,
+            action: `${params.role}.password_setup`,
+            result: 'denied',
+            metadata: { reason: 'setup_token_expired', ip: params.ipAddress },
+          });
+          return { ok: false, statusCode: 401, message: 'Setup code has expired. Request a new code.' };
+        }
+
+        if (tokenRow.failed_attempts >= tokenRow.max_attempts) {
+          this.db.prepare('UPDATE password_setup_tokens SET used_at = ? WHERE id = ?').run(nowIso, tokenRow.id);
+          return { ok: false, statusCode: 429, message: 'Maximum setup attempts exceeded.' };
+        }
+
+        const a = Buffer.from(submittedHash, 'hex');
+        const b = Buffer.from(tokenRow.token_hash, 'hex');
+        const match = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+        if (!match) {
+          const nextAttempts = tokenRow.failed_attempts + 1;
+          const exhausted = nextAttempts >= tokenRow.max_attempts;
+          this.db
+            .prepare('UPDATE password_setup_tokens SET failed_attempts = ?, used_at = ? WHERE id = ?')
+            .run(nextAttempts, exhausted ? nowIso : null, tokenRow.id);
+
+          this.audit.record({
+            actorUserId: user.id,
+            actorRole: params.role,
+            action: `${params.role}.password_setup`,
+            result: 'failure',
+            metadata: { reason: 'invalid_setup_code', attempts: nextAttempts, ip: params.ipAddress },
+          });
+
+          return {
+            ok: false,
+            statusCode: exhausted ? 429 : 401,
+            message: exhausted
+              ? 'Maximum setup attempts exceeded. Request a new setup code.'
+              : 'Invalid institution setup code.',
+          };
+        }
+
+        this.db
+          .prepare('UPDATE password_setup_tokens SET used_at = ? WHERE id = ?')
+          .run(nowIso, tokenRow.id);
+
+        this.db
+          .prepare(
+            `UPDATE users
+             SET password_hash = ?, password_setup_required = 0,
+                 failed_login_attempts = 0, locked_until = NULL, updated_at = ?
+             WHERE id = ?`
+          )
+          .run(passwordHash, nowIso, user.id);
+
+        this.db
+          .prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+          .run(nowIso, user.id);
+
+        this.audit.record({
+          actorUserId: user.id,
+          actorRole: params.role,
+          centreId: user.centre_id,
+          action: `${params.role}.account_activated`,
+          result: 'success',
+          metadata: { username: user.username, ip: params.ipAddress },
+        });
+
+        return { ok: true };
+      }
+    );
+
+    if (!txOutcome.ok) {
+      throw Object.assign(new Error(txOutcome.message), { statusCode: txOutcome.statusCode });
+    }
+
+    return { username: user.username, role: params.role };
+  }
+
+  getAdminBootstrapStatus(): { initialSetupAvailable: boolean } {
+    const adminCount = (
+      this.db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'").get() as { cnt: number }
+    ).cnt;
+    const completedPolicy = this.db
+      .prepare("SELECT key FROM system_policies WHERE key = 'admin_bootstrap_completed'")
+      .get();
+    return { initialSetupAvailable: adminCount === 0 && !completedPolicy };
+  }
+
+  async completeInitialAdminSetup(params: {
+    adminId: string;
+    email: string;
+    phoneRaw?: string;
+    bootstrapSecret: string;
+    newPassword: string;
+    confirmPassword: string;
+    ipAddress: string;
+  }) {
+    if (params.newPassword !== params.confirmPassword) {
+      throw Object.assign(new Error('Password and confirmation do not match.'), { statusCode: 400 });
+    }
+    if (params.newPassword.length < 10) {
+      throw Object.assign(new Error('Password must be at least 10 characters long.'), { statusCode: 400 });
+    }
+
+    if (!this.config.adminBootstrapSecret) {
+      this.audit.record({
+        actorRole: 'admin',
+        action: 'admin.initial_setup',
+        result: 'denied',
+        metadata: { reason: 'bootstrap_secret_not_configured', ip: params.ipAddress },
+      });
+      throw Object.assign(
+        new Error('Initial administrator setup is disabled: server bootstrap secret is not configured.'),
+        { statusCode: 403 }
+      );
+    }
+
+    const submittedHash = Buffer.from(sha256Hex(params.bootstrapSecret.trim()), 'hex');
+    const expectedHash = Buffer.from(sha256Hex(this.config.adminBootstrapSecret), 'hex');
+    if (!crypto.timingSafeEqual(submittedHash, expectedHash)) {
+      this.audit.record({
+        actorRole: 'admin',
+        action: 'admin.initial_setup',
+        result: 'denied',
+        metadata: { reason: 'invalid_bootstrap_secret', ip: params.ipAddress },
+      });
+      throw Object.assign(new Error('Invalid server bootstrap secret.'), { statusCode: 403 });
+    }
+
+    const passwordHash = await hashPassword(params.newPassword);
+    const adminUserId = crypto.randomUUID();
+    const phoneE164 = params.phoneRaw?.trim()
+      ? normalizePhoneE164(params.phoneRaw, this.config.smsDefaultCountryCode)
+      : `+9100000${crypto.randomInt(10000, 99999)}`;
+    const totpSetup = generateTotpSetup(params.adminId.trim());
+    const mfaEnc = encryptStringAtRest(totpSetup.base32Secret, this.config.mfaEncKey);
+    const nowIso = new Date().toISOString();
+
+    const txOutcome = runInTransaction(
+      this.db,
+      (): { ok: true } | { ok: false; statusCode: number; message: string } => {
+        const { initialSetupAvailable } = this.getAdminBootstrapStatus();
+        if (!initialSetupAvailable) {
+          this.audit.record({
+            actorRole: 'admin',
+            action: 'admin.initial_setup',
+            result: 'denied',
+            metadata: { reason: 'admin_already_exists_permanently_disabled', ip: params.ipAddress },
+          });
+          return {
+            ok: false,
+            statusCode: 403,
+            message: 'Initial administrator setup is permanently disabled because an administrator already exists.',
+          };
+        }
+
+        this.db
+          .prepare(
+            `INSERT INTO users (
+              id, role, username, full_name, email, phone_e164, phone_verified,
+              password_hash, password_setup_required, mfa_secret_enc, mfa_enabled,
+              centre_id, status, failed_login_attempts, locked_until, created_at, updated_at
+            ) VALUES (?, 'admin', ?, ?, ?, ?, 1, ?, 0, ?, 1, NULL, 'active', 0, NULL, ?, ?)`
+          )
+          .run(
+            adminUserId,
+            params.adminId.trim(),
+            params.adminId.trim(),
+            params.email.trim().toLowerCase(),
+            phoneE164,
+            passwordHash,
+            mfaEnc,
+            nowIso,
+            nowIso
+          );
+
+        this.db
+          .prepare(
+            `INSERT INTO system_policies (key, value_json, updated_by, updated_at)
+             VALUES ('admin_bootstrap_completed', ?, ?, ?)`
+          )
+          .run(JSON.stringify({ completedAt: nowIso, adminUserId }), adminUserId, nowIso);
+
+        this.audit.record({
+          actorUserId: adminUserId,
+          actorRole: 'admin',
+          action: 'admin.account_activated',
+          result: 'success',
+          metadata: { username: params.adminId.trim(), email: params.email.trim().toLowerCase(), ip: params.ipAddress },
+        });
+
+        return { ok: true };
+      }
+    );
+
+    if (!txOutcome.ok) {
+      throw Object.assign(new Error(txOutcome.message), { statusCode: txOutcome.statusCode });
+    }
+
+    return {
+      userId: adminUserId,
+      adminId: params.adminId.trim(),
+      email: params.email.trim().toLowerCase(),
+      mfaSecret: totpSetup.base32Secret,
+      otpauthUri: totpSetup.otpauthUri,
+    };
   }
 }
 

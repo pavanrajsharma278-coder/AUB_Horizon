@@ -42,6 +42,15 @@ export function applyMigrations(db: DatabaseSync): void {
   if (!colNames.has('lockdown_incident_id')) {
     db.exec('ALTER TABLE paper_versions ADD COLUMN lockdown_incident_id TEXT;');
   }
+
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  const userColNames = new Set(userCols.map((c) => c.name));
+  if (!userColNames.has('email')) {
+    db.exec('ALTER TABLE users ADD COLUMN email TEXT;');
+  }
+  if (!userColNames.has('password_setup_required')) {
+    db.exec('ALTER TABLE users ADD COLUMN password_setup_required INTEGER NOT NULL DEFAULT 0;');
+  }
 }
 
 /**

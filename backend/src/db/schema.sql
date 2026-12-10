@@ -13,9 +13,11 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL CHECK (role IN ('student', 'conductor', 'trustee', 'admin')),
   username TEXT NOT NULL UNIQUE,
   full_name TEXT NOT NULL,
+  email TEXT,
   phone_e164 TEXT NOT NULL UNIQUE,
   phone_verified INTEGER NOT NULL DEFAULT 0 CHECK (phone_verified IN (0, 1)),
   password_hash TEXT NOT NULL,
+  password_setup_required INTEGER NOT NULL DEFAULT 0 CHECK (password_setup_required IN (0, 1)),
   mfa_secret_enc TEXT,
   mfa_enabled INTEGER NOT NULL DEFAULT 0 CHECK (mfa_enabled IN (0, 1)),
   centre_id TEXT REFERENCES centres(id) ON DELETE RESTRICT,
@@ -339,6 +341,20 @@ CREATE TABLE IF NOT EXISTS security_notifications (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS password_setup_tokens (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('conductor', 'trustee', 'admin')),
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  issued_by TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_setup_tokens_user_role ON password_setup_tokens(user_id, role, created_at);
 CREATE INDEX IF NOT EXISTS idx_users_role_centre ON users(role, centre_id);
 CREATE INDEX IF NOT EXISTS idx_otp_user_purpose ON otp_challenges(user_id, purpose, created_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, expires_at);

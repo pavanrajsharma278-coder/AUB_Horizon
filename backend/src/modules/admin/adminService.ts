@@ -212,11 +212,11 @@ export class AdminService {
     username: string;
     fullName: string;
     phoneRaw: string;
-    password: string;
+    password?: string;
     centreId: string;
     actorUserId: string;
   }) {
-    if (params.password.length < 10) {
+    if (params.password !== undefined && params.password.length < 10) {
       throw Object.assign(new Error('Password must be at least 10 characters.'), { statusCode: 400 });
     }
     const centre = this.db.prepare('SELECT id FROM centres WHERE id = ?').get(params.centreId);
@@ -227,17 +227,28 @@ export class AdminService {
     const id = crypto.randomUUID();
     const nowIso = new Date().toISOString();
     const phoneE164 = normalizePhoneE164(params.phoneRaw, this.config.smsDefaultCountryCode);
-    const passwordHash = await hashPassword(params.password);
+    const pendingSetup = params.password === undefined;
+    const passwordHash = pendingSetup ? '!PENDING_SETUP!' : await hashPassword(params.password!);
 
     this.db
       .prepare(
         `INSERT INTO users (
           id, role, username, full_name, phone_e164, phone_verified, password_hash,
-          mfa_secret_enc, mfa_enabled, centre_id, status, failed_login_attempts, locked_until,
-          created_at, updated_at
-        ) VALUES (?, 'conductor', ?, ?, ?, 1, ?, NULL, 0, ?, 'active', 0, NULL, ?, ?)`
+          password_setup_required, mfa_secret_enc, mfa_enabled, centre_id, status,
+          failed_login_attempts, locked_until, created_at, updated_at
+        ) VALUES (?, 'conductor', ?, ?, ?, 1, ?, ?, NULL, 0, ?, 'active', 0, NULL, ?, ?)`
       )
-      .run(id, params.username.trim(), params.fullName.trim(), phoneE164, passwordHash, params.centreId, nowIso, nowIso);
+      .run(
+        id,
+        params.username.trim(),
+        params.fullName.trim(),
+        phoneE164,
+        passwordHash,
+        pendingSetup ? 1 : 0,
+        params.centreId,
+        nowIso,
+        nowIso
+      );
 
     this.audit.record({
       actorUserId: params.actorUserId,
@@ -245,10 +256,40 @@ export class AdminService {
       centreId: params.centreId,
       action: 'admin.conductor_created',
       result: 'success',
-      metadata: { conductorUserId: id, username: params.username.trim() },
+      metadata: { conductorUserId: id, username: params.username.trim(), pendingFirstTimeSetup: pendingSetup },
     });
 
+    if (pendingSetup) {
+      const issued = this.authService.issuePasswordSetupToken({
+        userId: id,
+        role: 'conductor',
+        issuedBy: params.actorUserId,
+      });
+      return {
+        id,
+        username: params.username.trim(),
+        centreId: params.centreId,
+        setupCode: issued.setupCode,
+        setupExpiresAt: issued.expiresAt,
+      };
+    }
+
     return { id, username: params.username.trim(), centreId: params.centreId };
+  }
+
+  issueUserSetupCode(params: { targetUserId: string; actorUserId: string; ttlMinutes?: number }) {
+    const user = this.db
+      .prepare("SELECT id, role FROM users WHERE id = ? AND role IN ('conductor', 'trustee')")
+      .get(params.targetUserId) as { id: string; role: 'conductor' | 'trustee' } | undefined;
+    if (!user) {
+      throw Object.assign(new Error('Target conductor or trustee account not found.'), { statusCode: 404 });
+    }
+    return this.authService.issuePasswordSetupToken({
+      userId: user.id,
+      role: user.role,
+      ttlMinutes: params.ttlMinutes,
+      issuedBy: params.actorUserId,
+    });
   }
 
   assignConductorToExamCentre(params: {

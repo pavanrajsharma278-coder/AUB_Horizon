@@ -41,6 +41,7 @@ const rawEnvSchema = z.object({
   EMAIL_WEBHOOK_AUTH_TOKEN: z.string().optional(),
   SECURITY_ALERT_EMAILS: z.string().optional(),
   SECURITY_ALERT_PHONES: z.string().optional(),
+  ADMIN_BOOTSTRAP_SECRET: z.string().optional(),
 });
 
 export interface AppConfig {
@@ -69,6 +70,7 @@ export interface AppConfig {
   emailWebhookAuthToken?: string;
   securityAlertEmails: string[];
   securityAlertPhones: string[];
+  adminBootstrapSecret?: string;
 }
 
 function isPlaceholder(val?: string): boolean {
@@ -168,5 +170,8 @@ export function loadConfig(overrides: Partial<Record<string, string | undefined>
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
+    adminBootstrapSecret: !isPlaceholder(parsed.ADMIN_BOOTSTRAP_SECRET)
+      ? parsed.ADMIN_BOOTSTRAP_SECRET
+      : undefined,
   };
 }

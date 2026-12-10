@@ -48,6 +48,13 @@ export function ConductorPortal({ onBack }: { onBack: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [setupMode, setSetupMode] = useState(false);
+  const [setupForm, setSetupForm] = useState({
+    conductorId: '',
+    setupCode: '',
+    newPassword: '',
+    confirmPassword: '',
+  });
 
   const [reportForm, setReportForm] = useState({
     examId: '',
@@ -127,6 +134,32 @@ export function ConductorPortal({ onBack }: { onBack: () => void }) {
     }
   }
 
+  async function handleFirstTimeSetup(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setInfo(null);
+    if (setupForm.newPassword !== setupForm.confirmPassword) {
+      setError('Password and confirmation do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiRequest('/api/auth/conductor/setup-password', {
+        method: 'POST',
+        body: setupForm,
+      });
+      setIdentifier(setupForm.conductorId.trim());
+      setPassword('');
+      setSetupForm({ conductorId: '', setupCode: '', newPassword: '', confirmPassword: '' });
+      setSetupMode(false);
+      setInfo('Password created successfully. Please sign in with your Conductor ID and new password.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'First-time password setup failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleLogout() {
     await apiRequest('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
     setCsrfToken(null);
@@ -154,40 +187,128 @@ export function ConductorPortal({ onBack }: { onBack: () => void }) {
 
       {!dashboard ? (
         <div className="mx-auto max-w-md rounded-2xl border border-stone-200 bg-white p-6">
-          <h1 className="mb-1 text-lg font-semibold">Centre Invigilator Sign In</h1>
-          <p className="mb-5 text-xs text-stone-500">
-            Access is isolated strictly to your server-assigned examination centre.
-          </p>
-          <form onSubmit={handleLogin} className="space-y-4">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-stone-700">Conductor Username</label>
-              <input
-                type="text"
-                required
-                value={identifier}
-                onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="conductor.101"
-                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-stone-700">Password</label>
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={busy}
-              className="w-full rounded-lg bg-stone-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-stone-800 disabled:opacity-50"
-            >
-              {busy ? 'Signing in...' : 'Sign In'}
-            </button>
-          </form>
+          {!setupMode ? (
+            <>
+              <h1 className="mb-1 text-lg font-semibold">Centre Invigilator Sign In</h1>
+              <p className="mb-5 text-xs text-stone-500">
+                Access is isolated strictly to your server-assigned examination centre.
+              </p>
+              <form onSubmit={handleLogin} className="space-y-4">
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-stone-700">Conductor ID</label>
+                  <input
+                    type="text"
+                    required
+                    value={identifier}
+                    onChange={(e) => setIdentifier(e.target.value)}
+                    placeholder="conductor.101"
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-stone-700">Password</label>
+                  <input
+                    type="password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full rounded-lg bg-stone-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+                >
+                  {busy ? 'Signing in...' : 'Sign In'}
+                </button>
+              </form>
+              <div className="mt-4 border-t border-stone-100 pt-4 text-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setInfo(null);
+                    setSetupMode(true);
+                  }}
+                  className="text-xs font-medium text-stone-700 underline underline-offset-4 hover:text-stone-900"
+                >
+                  First time here? Set up your password
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <h1 className="mb-1 text-lg font-semibold">Conductor First-Time Password Setup</h1>
+              <p className="mb-5 text-xs text-stone-500">
+                Enter your pre-registered Conductor ID and the one-time setup code issued by your institution.
+              </p>
+              <form onSubmit={handleFirstTimeSetup} className="space-y-3.5">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-stone-700">Registered Conductor ID</label>
+                  <input
+                    type="text"
+                    required
+                    value={setupForm.conductorId}
+                    onChange={(e) => setSetupForm({ ...setupForm, conductorId: e.target.value })}
+                    placeholder="conductor.101"
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-stone-700">Institution Setup Code</label>
+                  <input
+                    type="text"
+                    required
+                    value={setupForm.setupCode}
+                    onChange={(e) => setSetupForm({ ...setupForm, setupCode: e.target.value })}
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 font-mono text-sm outline-none focus:border-stone-900"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-stone-700">New Password (min 10 chars)</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={10}
+                    value={setupForm.newPassword}
+                    onChange={(e) => setSetupForm({ ...setupForm, newPassword: e.target.value })}
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-stone-700">Confirm New Password</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={10}
+                    value={setupForm.confirmPassword}
+                    onChange={(e) => setSetupForm({ ...setupForm, confirmPassword: e.target.value })}
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full rounded-lg bg-stone-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+                >
+                  {busy ? 'Setting up password...' : 'Set Password & Continue'}
+                </button>
+              </form>
+              <div className="mt-4 border-t border-stone-100 pt-4 text-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setSetupMode(false);
+                  }}
+                  className="text-xs font-medium text-stone-600 hover:text-stone-900"
+                >
+                  Back to Conductor Sign In
+                </button>
+              </div>
+            </>
+          )}
         </div>
       ) : (
         <div className="space-y-6">

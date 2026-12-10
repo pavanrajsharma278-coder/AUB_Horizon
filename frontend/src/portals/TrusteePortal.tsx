@@ -54,9 +54,15 @@ interface TrusteeDashboard {
 }
 
 export function TrusteePortal({ onBack }: { onBack: () => void }) {
-  const [stage, setStage] = useState<'login' | 'mfa' | 'dashboard'>('login');
+  const [stage, setStage] = useState<'login' | 'setup' | 'mfa' | 'dashboard'>('login');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [setupForm, setSetupForm] = useState({
+    trusteeId: '',
+    setupCode: '',
+    newPassword: '',
+    confirmPassword: '',
+  });
   const [totpCode, setTotpCode] = useState('');
   const [comments, setComments] = useState<Record<string, string>>({});
   const [dashboard, setDashboard] = useState<TrusteeDashboard | null>(null);
@@ -160,6 +166,32 @@ export function TrusteePortal({ onBack }: { onBack: () => void }) {
     }
   }
 
+  async function handleFirstTimeSetup(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setInfo(null);
+    if (setupForm.newPassword !== setupForm.confirmPassword) {
+      setError('Password and confirmation do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiRequest('/api/auth/trustee/setup-password', {
+        method: 'POST',
+        body: setupForm,
+      });
+      setIdentifier(setupForm.trusteeId.trim());
+      setPassword('');
+      setSetupForm({ trusteeId: '', setupCode: '', newPassword: '', confirmPassword: '' });
+      setStage('login');
+      setInfo('Trustee password activated. Please sign in with your Trustee ID and new password.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Trustee password setup failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleLogout() {
     await apiRequest('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
     setCsrfToken(null);
@@ -194,7 +226,7 @@ export function TrusteePortal({ onBack }: { onBack: () => void }) {
           </p>
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-stone-700">Trustee Username</label>
+              <label className="mb-1.5 block text-xs font-medium text-stone-700">Trustee ID</label>
               <input
                 type="text"
                 required
@@ -222,6 +254,92 @@ export function TrusteePortal({ onBack }: { onBack: () => void }) {
               Continue to Authenticator MFA
             </button>
           </form>
+          <div className="mt-4 border-t border-stone-100 pt-4 text-center">
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                setInfo(null);
+                setStage('setup');
+              }}
+              className="text-xs font-medium text-stone-700 underline underline-offset-4 hover:text-stone-900"
+            >
+              First time here? Set up your password
+            </button>
+          </div>
+        </div>
+      )}
+
+      {stage === 'setup' && (
+        <div className="mx-auto max-w-md rounded-2xl border border-stone-200 bg-white p-6">
+          <h1 className="mb-1 text-lg font-semibold">Trustee First-Time Password Setup</h1>
+          <p className="mb-5 text-xs text-stone-500">
+            Activate your individual trustee account using your registered Trustee ID and unique setup code.
+          </p>
+          <form onSubmit={handleFirstTimeSetup} className="space-y-3.5">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">Registered Trustee ID</label>
+              <input
+                type="text"
+                required
+                value={setupForm.trusteeId}
+                onChange={(e) => setSetupForm({ ...setupForm, trusteeId: e.target.value })}
+                placeholder="trustee.1"
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">Unique Setup Code</label>
+              <input
+                type="text"
+                required
+                value={setupForm.setupCode}
+                onChange={(e) => setSetupForm({ ...setupForm, setupCode: e.target.value })}
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 font-mono text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">New Password (min 10 chars)</label>
+              <input
+                type="password"
+                required
+                minLength={10}
+                value={setupForm.newPassword}
+                onChange={(e) => setSetupForm({ ...setupForm, newPassword: e.target.value })}
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700">Confirm New Password</label>
+              <input
+                type="password"
+                required
+                minLength={10}
+                value={setupForm.confirmPassword}
+                onChange={(e) => setSetupForm({ ...setupForm, confirmPassword: e.target.value })}
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-stone-900"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full rounded-lg bg-stone-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+            >
+              {busy ? 'Activating account...' : 'Set Password & Continue'}
+            </button>
+          </form>
+          <div className="mt-4 border-t border-stone-100 pt-4 text-center">
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                setStage('login');
+              }}
+              className="text-xs font-medium text-stone-600 hover:text-stone-900"
+            >
+              Back to Trustee Sign In
+            </button>
+          </div>
         </div>
       )}
 

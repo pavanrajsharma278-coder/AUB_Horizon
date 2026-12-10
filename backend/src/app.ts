@@ -312,6 +312,31 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
   );
 
   app.post(
+    '/api/auth/conductor/setup-password',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const body = z
+        .object({
+          conductorId: z.string().min(2).max(60),
+          setupCode: z.string().min(6).max(128),
+          newPassword: z.string().min(10).max(128),
+          confirmPassword: z.string().min(10).max(128),
+        })
+        .parse(req.body);
+
+      const activated = await authService.completeFirstTimePasswordSetup({
+        role: 'conductor',
+        identifier: body.conductorId,
+        setupCode: body.setupCode,
+        newPassword: body.newPassword,
+        confirmPassword: body.confirmPassword,
+        ipAddress: req.ip ?? 'unknown',
+      });
+      res.json({ activated: true, ...activated });
+    })
+  );
+
+  app.post(
     '/api/auth/trustee/login',
     authLimiter,
     asyncHandler(async (req, res) => {
@@ -363,6 +388,31 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
   );
 
   app.post(
+    '/api/auth/trustee/setup-password',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const body = z
+        .object({
+          trusteeId: z.string().min(2).max(60),
+          setupCode: z.string().min(6).max(128),
+          newPassword: z.string().min(10).max(128),
+          confirmPassword: z.string().min(10).max(128),
+        })
+        .parse(req.body);
+
+      const activated = await authService.completeFirstTimePasswordSetup({
+        role: 'trustee',
+        identifier: body.trusteeId,
+        setupCode: body.setupCode,
+        newPassword: body.newPassword,
+        confirmPassword: body.confirmPassword,
+        ipAddress: req.ip ?? 'unknown',
+      });
+      res.json({ activated: true, ...activated });
+    })
+  );
+
+  app.post(
     '/api/auth/admin/login',
     authLimiter,
     asyncHandler(async (req, res) => {
@@ -410,6 +460,45 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
       });
       setSessionCookie(res, newSession.rawSessionToken, config);
       res.json({ authenticated: true, role: 'admin', csrfToken: newSession.csrfSecret });
+    })
+  );
+
+  app.get('/api/auth/admin/setup-status', (_req, res) => {
+    res.json(authService.getAdminBootstrapStatus());
+  });
+
+  app.post(
+    '/api/auth/admin/initial-setup',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const body = z
+        .object({
+          adminId: z.string().min(3).max(40).regex(/^[A-Za-z0-9._-]+$/),
+          email: z.string().email().max(160),
+          phone: z.string().min(8).max(20).optional(),
+          bootstrapSecret: z.string().min(8).max(256),
+          newPassword: z.string().min(10).max(128),
+          confirmPassword: z.string().min(10).max(128),
+        })
+        .parse(req.body);
+
+      const created = await authService.completeInitialAdminSetup({
+        adminId: body.adminId,
+        email: body.email,
+        phoneRaw: body.phone,
+        bootstrapSecret: body.bootstrapSecret,
+        newPassword: body.newPassword,
+        confirmPassword: body.confirmPassword,
+        ipAddress: req.ip ?? 'unknown',
+      });
+
+      res.status(201).json({
+        activated: true,
+        adminId: created.adminId,
+        email: created.email,
+        mfaSecret: created.mfaSecret,
+        otpauthUri: created.otpauthUri,
+      });
     })
   );
 
@@ -695,7 +784,7 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
           username: z.string().min(3).max(40),
           fullName: z.string().min(2).max(120),
           phone: z.string().min(8).max(20),
-          password: z.string().min(10).max(128),
+          password: z.string().min(10).max(128).optional(),
           centreId: z.string().uuid(),
         })
         .parse(req.body);
@@ -709,6 +798,26 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
       });
       res.status(201).json(created);
     })
+  );
+
+  app.post(
+    '/api/admin/users/:userId/setup-code',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const targetUserId = z.string().uuid().parse(req.params.userId);
+      const body = z
+        .object({ ttlMinutes: z.number().int().min(5).max(10080).optional() })
+        .parse(req.body ?? {});
+      const issued = adminService.issueUserSetupCode({
+        targetUserId,
+        actorUserId: req.auth!.userId,
+        ttlMinutes: body.ttlMinutes,
+      });
+      res.status(201).json(issued);
+    }
   );
 
   app.post(

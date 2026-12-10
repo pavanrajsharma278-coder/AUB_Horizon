@@ -14,9 +14,11 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL CHECK (role IN ('student', 'conductor', 'trustee', 'admin')),
   username TEXT NOT NULL UNIQUE,
   full_name TEXT NOT NULL,
+  email TEXT,
   phone_e164 TEXT NOT NULL UNIQUE,
   phone_verified BOOLEAN NOT NULL DEFAULT FALSE,
   password_hash TEXT NOT NULL,
+  password_setup_required BOOLEAN NOT NULL DEFAULT FALSE,
   mfa_secret_enc TEXT,
   mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE,
   centre_id UUID REFERENCES centres(id) ON DELETE RESTRICT,
@@ -262,6 +264,19 @@ CREATE TABLE IF NOT EXISTS incident_recovery_approvals (
   rationale TEXT,
   voted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE(incident_id, trustee_id)
+);
+
+CREATE TABLE IF NOT EXISTS password_setup_tokens (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('conductor', 'trustee', 'admin')),
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  issued_by TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS security_notifications (
