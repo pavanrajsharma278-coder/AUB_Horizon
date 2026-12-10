@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.git/
+data/*.sqlite*
+storage/encrypted_papers/*.enc
+backend/dist/
+frontend/dist/
+*.log

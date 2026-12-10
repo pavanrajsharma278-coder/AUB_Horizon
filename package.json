@@ -1,0 +1,19 @@
+{
+  "name": "secure-exam-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Secure Examination & Controlled Question Paper Release Platform",
+  "scripts": {
+    "dev:backend": "npm --workspace=backend run dev",
+    "dev:frontend": "npm --workspace=frontend run dev",
+    "build": "npm --workspace=backend run build && npm --workspace=frontend run build",
+    "start": "node backend/dist/server.js",
+    "migrate": "npm --workspace=backend run migrate",
+    "seed": "npm --workspace=backend run seed",
+    "test": "npm --workspace=backend test"
+  },
+  "workspaces": [
+    "backend",
+    "frontend"
+  ]
+}

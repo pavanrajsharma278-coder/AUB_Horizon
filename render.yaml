@@ -1,0 +1,43 @@
+services:
+  - type: web
+    name: aegis-exam-platform
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    disk:
+      name: exam-secure-storage
+      mountPath: /app/storage
+      sizeGB: 5
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SERVE_FRONTEND
+        value: "true"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: SQLITE_PATH
+        value: /app/storage/exam_platform.sqlite
+      - key: PAPER_STORAGE_DIR
+        value: /app/storage/encrypted_papers
+      - key: FRONTEND_ORIGIN
+        sync: false # Set to your Render HTTPS URL, e.g. https://aegis-exam-platform.onrender.com
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: OTP_HMAC_SECRET
+        generateValue: true
+      - key: PAPER_KEK_HEX
+        sync: false # Generate 64 hex chars (32 bytes) via: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+      - key: MFA_ENC_KEY_HEX
+        sync: false # Generate 64 hex chars (32 bytes)
+      - key: ED25519_PRIVATE_KEY_B64
+        sync: false
+      - key: ED25519_PUBLIC_KEY_B64
+        sync: false
+      - key: SMS_PROVIDER
+        value: twilio
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM_NUMBER
+        sync: false

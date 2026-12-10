@@ -1,0 +1,27 @@
+# Environment & secrets (NEVER commit real secrets)
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+.vite/
+
+# Local database & encrypted storage blobs
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+storage/encrypted_papers/*
+!storage/encrypted_papers/.gitkeep
+
+# Logs & test artifacts
+logs/
+*.log
+coverage/
+.DS_Store
+Thumbs.db
