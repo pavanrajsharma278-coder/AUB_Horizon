@@ -4,7 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SCHEMA_PATH = path.join(__dirname, 'schema.sql');
+const DIST_OR_LOCAL_SCHEMA = path.join(__dirname, 'schema.sql');
+const SRC_FALLBACK_SCHEMA = path.resolve(__dirname, '../../src/db/schema.sql');
+const SCHEMA_PATH = fs.existsSync(DIST_OR_LOCAL_SCHEMA) ? DIST_OR_LOCAL_SCHEMA : SRC_FALLBACK_SCHEMA;
 
 export type DbConnection = DatabaseSync;
 
