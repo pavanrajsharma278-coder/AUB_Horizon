@@ -108,7 +108,7 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
   } = services;
   const app = express();
 
-  if (config.nodeEnv === 'production') {
+  if (config.nodeEnv === 'production' || config.serveFrontend) {
     app.set('trust proxy', 1);
   }
 
