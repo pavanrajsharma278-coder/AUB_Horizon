@@ -731,6 +731,13 @@ describe('Secure Examination Platform — Full Security Suite', () => {
       expect(homeRes.text).toContain('AegisExam');
       await request(prodApp).get('/storage/encrypted_papers/test.enc').expect(403);
       await request(prodApp).get('/api/papers/secret').expect(401);
+
+      const renderOriginCfg = loadConfig({
+        NODE_ENV: 'test',
+        SQLITE_PATH: ':memory:',
+        RENDER_EXTERNAL_URL: 'https://aub-horizon.onrender.com',
+      });
+      expect(renderOriginCfg.frontendOrigin).toBe('https://aub-horizon.onrender.com');
     });
   });
 });

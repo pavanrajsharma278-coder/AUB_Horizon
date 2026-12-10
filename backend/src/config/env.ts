@@ -16,7 +16,8 @@ const hex64Schema = z.string().regex(/^[0-9a-fA-F]{64}$/, 'Must be a 64-char hex
 const rawEnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
-  FRONTEND_ORIGIN: z.string().default('http://localhost:5173'),
+  FRONTEND_ORIGIN: z.string().optional(),
+  RENDER_EXTERNAL_URL: z.string().optional(),
   SERVE_FRONTEND: z.string().optional(),
   FRONTEND_DIST_DIR: z.string().optional(),
   DB_CLIENT: z.enum(['sqlite']).default('sqlite'),
@@ -127,7 +128,10 @@ export function loadConfig(overrides: Partial<Record<string, string | undefined>
   return {
     nodeEnv: parsed.NODE_ENV,
     port: parsed.PORT,
-    frontendOrigin: parsed.FRONTEND_ORIGIN,
+    frontendOrigin:
+      parsed.FRONTEND_ORIGIN ||
+      parsed.RENDER_EXTERNAL_URL ||
+      'http://localhost:5173',
     serveFrontend: parsed.SERVE_FRONTEND
       ? parsed.SERVE_FRONTEND === 'true'
       : parsed.NODE_ENV === 'production',

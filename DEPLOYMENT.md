@@ -23,11 +23,12 @@ console.log('ED25519_PUBLIC_KEY_B64=' + kp.publicKey.toString('base64'));
 "
 ```
 
-### Step B — Option 1: One-Click Cloud Deployment (Render Blueprint)
+### Step B — Option 1: Free Cloud Deployment (Render Blueprint)
 1. Push this repository to GitHub/GitLab (`.gitignore` excludes `.env`, `*.sqlite`, and `*.enc`).
-2. Create a new **Blueprint** on Render using [render.yaml](render.yaml).
-3. Configure the prompted environment variables (`FRONTEND_ORIGIN=https://<your-service>.onrender.com`, the generated cryptographic keys, and `TWILIO_*` / `SMS_WEBHOOK_*`).
+2. Create a new **Blueprint** on Render using [render.yaml](render.yaml) (`plan: free` — `$0/month`).
+3. Paste the generated cryptographic keys from Step A (`PAPER_KEK_HEX`, `MFA_ENC_KEY_HEX`, `ED25519_PRIVATE_KEY_B64`, `ED25519_PUBLIC_KEY_B64`) and free-trial Twilio credentials (or set `SMS_PROVIDER=none` until configured). `FRONTEND_ORIGIN` automatically falls back to `RENDER_EXTERNAL_URL`.
 4. Render provisions TLS automatically and gives you a permanent public `https://*.onrender.com` URL.
+5. **Free-Tier Storage Note:** Render's `$0` free web service uses an ephemeral container filesystem (resetting local SQLite & `/app/storage` when the service sleeps after 15 minutes of inactivity). For persistent cloud storage across restarts, attach a paid disk or migrate runtime queries to managed PostgreSQL (`backend/src/db/postgres_schema.sql`).
 
 ### Step B — Option 2: Self-Hosted VPS with Docker + Nginx TLS
 1. Place valid TLS certificates (`fullchain.pem` and `privkey.pem`, e.g., via Let's Encrypt) inside `deploy/certs/`.
