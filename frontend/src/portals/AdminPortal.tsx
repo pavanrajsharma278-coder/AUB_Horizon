@@ -66,7 +66,9 @@ interface AdminDashboard {
 
 export function AdminPortal({ onBack }: { onBack: () => void }) {
   const [stage, setStage] = useState<'login' | 'initial_setup' | 'mfa' | 'dashboard'>('login');
-  const [tab, setTab] = useState<'overview' | 'incidents' | 'operations' | 'users' | 'audit'>('overview');
+  const [tab, setTab] = useState<
+    'overview' | 'incidents' | 'operations' | 'centres_offline' | 'qbank' | 'users' | 'audit'
+  >('overview');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [initialSetupAvailable, setInitialSetupAvailable] = useState(false);
@@ -104,6 +106,47 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
   >([]);
   const [lockdownForm, setLockdownForm] = useState({ examId: '', reason: '' });
   const [investigationNotes, setInvestigationNotes] = useState<Record<string, string>>({});
+  const [scanResults, setScanResults] = useState<
+    Array<{
+      examId: string;
+      examCode?: string;
+      title?: string;
+      versionNumber?: number;
+      lifecycleState?: string;
+      valid: boolean;
+      reason?: string;
+      incidentId?: string;
+    }>
+  >([]);
+  const [detectQuery, setDetectQuery] = useState('');
+  const [triggerLockdownOnMatch, setTriggerLockdownOnMatch] = useState(false);
+  const [detectResult, setDetectResult] = useState<{
+    matched: boolean;
+    matchType: string;
+    watermarkTag?: string;
+    sha256?: string;
+    checkedSha256?: string;
+    lockdownTriggered?: boolean;
+    lockdownIncidentId?: string | null;
+    attribution?: {
+      studentName: string;
+      registrationNumber: string;
+      centreCode: string;
+      centreName: string;
+      examCode: string;
+      examTitle: string;
+      versionNumber: number;
+      lifecycleState: string;
+      issuedAt: string;
+      useCount: number;
+    };
+    examination?: {
+      examCode: string;
+      examTitle: string;
+      versionNumber: number;
+      lifecycleState: string;
+    };
+  } | null>(null);
   const [auditLogs, setAuditLogs] = useState<
     Array<{ id: number; timestamp: string; actor_role: string | null; action: string; result: string; entry_hash: string }>
   >([]);
@@ -118,6 +161,158 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
     maxAttempts: 5,
     resendCooldownSeconds: 30,
   });
+
+  const [centreSummary, setCentreSummary] = useState<{
+    totalCentres: number;
+    maxCentres: number;
+    onlineCentres: number;
+    offlineCapableCentres: number;
+    targetOfflineCapableCentres: number;
+    activeCentres: number;
+    suspendedCentres: number;
+    is500CentreSplitCompliant: boolean;
+  } | null>(null);
+  const [managedCentres, setManagedCentres] = useState<
+    Array<{
+      id: string;
+      code: string;
+      name: string;
+      location: string;
+      connectivity_mode: 'ONLINE' | 'OFFLINE_CAPABLE';
+      status: 'active' | 'suspended';
+      assigned_exam_id: string | null;
+    }>
+  >([]);
+  const [centreCreds, setCentreCreds] = useState<
+    Array<{
+      id: string;
+      centre_code: string;
+      secret_prefix: string;
+      connectivity_mode: string;
+      expires_at: string;
+      revoked_at: string | null;
+      has_offline_cert: number;
+    }>
+  >([]);
+  const [issuedCredSecret, setIssuedCredSecret] = useState<{
+    centreCode: string;
+    credentialId: string;
+    rawSecret: string;
+    offlineCertB64: string | null;
+  } | null>(null);
+  const [offlineAuths, setOfflineAuths] = useState<
+    Array<{
+      id: string;
+      exam_code: string;
+      centre_code: string;
+      paper_version_number: number;
+      payload_bytes: number;
+      expires_at: string;
+      revoked_at: string | null;
+      used_at: string | null;
+    }>
+  >([]);
+  const [offlineSyncEvents, setOfflineSyncEvents] = useState<
+    Array<{
+      event_id: string;
+      centre_code: string;
+      event_type: string;
+      sync_status: string;
+      conflict_reason: string | null;
+      synced_at: string;
+    }>
+  >([]);
+  const [issuedOfflinePayload, setIssuedOfflinePayload] = useState<{
+    centreCode: string;
+    payloadB64u: string;
+    rawBytesLength: number;
+    serializedBytesLength: number;
+  } | null>(null);
+  const [offlineIssueForm, setOfflineIssueForm] = useState({ examId: '', centreId: '' });
+
+  const [qbOverview, setQbOverview] = useState<{
+    topicsCount: number;
+    maxTopics: number;
+    settersCount: number;
+    maxSetters: number;
+    maxSubmissionsPerSetter: number;
+    maxTotalCapacity: number;
+    totalSubmissions: number;
+    submittedCount: number;
+    approvedCount: number;
+    rejectedCount: number;
+    archivedCount: number;
+    minApprovedBankTarget: number;
+    isApprovedBankTargetMet: boolean;
+    topicsBreakdown: Array<{ topicId: string; topicNumber: number; code: string; name: string; total: number; approved: number }>;
+  } | null>(null);
+  const [settersList, setSettersList] = useState<
+    Array<{
+      setter_id: string;
+      setter_code: string;
+      username: string;
+      full_name: string;
+      subject_specialty: string;
+      status: string;
+      total_submissions: number;
+      approved_count: number;
+    }>
+  >([]);
+  const [bankQuestions, setBankQuestions] = useState<
+    Array<{
+      id: string;
+      question_code: string;
+      topic_code: string;
+      setter_code: string;
+      question_text: string;
+      difficulty: string;
+      approval_status: string;
+    }>
+  >([]);
+  const [setterForm, setSetterForm] = useState({
+    username: '',
+    fullName: '',
+    phone: '',
+    password: '',
+    setterCode: '',
+    subjectSpecialty: '',
+  });
+  const [genExamId, setGenExamId] = useState('');
+  const [genReport, setGenReport] = useState<{
+    totalQuestions: number;
+    totalMarks: number;
+    distinctTopics: number;
+    distinctSetters: number;
+    maxQuestionsByAnySetter: number;
+    valid: boolean;
+    paperVersionId: string;
+    versionNumber: number;
+    questionsPerTopic: Record<string, number>;
+  } | null>(null);
+
+  async function loadScalePanels() {
+    const [ctrRes, credRes, offRes, qbRes, setRes, qRes] = await Promise.all([
+      apiRequest<{ summary: NonNullable<typeof centreSummary>; centres: typeof managedCentres }>('/api/admin/centres?limit=100'),
+      apiRequest<{ credentials: typeof centreCreds }>('/api/admin/centre-credentials'),
+      apiRequest<{ authorizations: typeof offlineAuths; syncedEvents: typeof offlineSyncEvents }>('/api/admin/offline-releases'),
+      apiRequest<NonNullable<typeof qbOverview>>('/api/admin/question-bank/overview'),
+      apiRequest<{ setters: typeof settersList }>('/api/admin/setters'),
+      apiRequest<{ questions: typeof bankQuestions }>('/api/admin/questions?limit=50'),
+    ]);
+    setCentreSummary(ctrRes.summary);
+    setManagedCentres(ctrRes.centres);
+    setCentreCreds(credRes.credentials);
+    setOfflineAuths(offRes.authorizations);
+    setOfflineSyncEvents(offRes.syncedEvents);
+    setQbOverview(qbRes);
+    setSettersList(setRes.setters);
+    setBankQuestions(qRes.questions);
+    const firstOffline = ctrRes.centres.find((c) => c.connectivity_mode === 'OFFLINE_CAPABLE');
+    setOfflineIssueForm((prev) => ({
+      examId: prev.examId || '',
+      centreId: prev.centreId || firstOffline?.id || '',
+    }));
+  }
 
   async function loadDashboard() {
     const data = await apiRequest<AdminDashboard>('/api/admin/dashboard');
@@ -135,6 +330,8 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
       ...prev,
       examId: prev.examId || data.exams[0]?.id || '',
     }));
+    setGenExamId((prev) => prev || data.exams[0]?.id || '');
+    setOfflineIssueForm((prev) => ({ ...prev, examId: prev.examId || data.exams[0]?.id || '' }));
     const [auditRes, incRes] = await Promise.all([
       apiRequest<{
         logs: Array<{ id: number; timestamp: string; actor_role: string | null; action: string; result: string; entry_hash: string }>;
@@ -143,6 +340,7 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
     ]);
     setAuditLogs(auditRes.logs);
     setIncidents(incRes.incidents);
+    await loadScalePanels().catch(() => {});
     setStage('dashboard');
   }
 
@@ -254,10 +452,20 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
     setError(null);
     setInfo(null);
     try {
-      const res = await apiRequest<{ scanned: number; results: Array<{ valid: boolean }> }>(
-        '/api/admin/security/integrity-scan',
-        { method: 'POST', body: {} }
-      );
+      const res = await apiRequest<{
+        scanned: number;
+        results: Array<{
+          examId: string;
+          examCode?: string;
+          title?: string;
+          versionNumber?: number;
+          lifecycleState?: string;
+          valid: boolean;
+          reason?: string;
+          incidentId?: string;
+        }>;
+      }>('/api/admin/security/integrity-scan', { method: 'POST', body: {} });
+      setScanResults(res.results);
       const failed = res.results.filter((r) => !r.valid).length;
       setInfo(
         failed > 0
@@ -268,6 +476,39 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Integrity scan failed.');
     }
+  }
+
+  async function handleDetectPaper(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    try {
+      const res = await apiRequest<NonNullable<typeof detectResult>>('/api/admin/security/detect-paper', {
+        method: 'POST',
+        body: { query: detectQuery, triggerLockdownOnMatch },
+      });
+      setDetectResult(res);
+      if (res.lockdownTriggered) {
+        setInfo(`Paper match confirmed and Emergency Lockdown activated (${res.lockdownIncidentId}).`);
+        await loadDashboard();
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Paper detection check failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleComputeFileFingerprint(file?: File) {
+    if (!file) return;
+    const buffer = await file.arrayBuffer();
+    const digest = await window.crypto.subtle.digest('SHA-256', buffer);
+    const hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    setDetectQuery(hex);
+    setInfo(`Computed local SHA-256 fingerprint for ${file.name}. Click Detect Paper to check.`);
   }
 
   async function handleManualLockdown(e: React.FormEvent) {
@@ -617,6 +858,8 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
                 ['overview', 'Alerts & Releases'],
                 ['incidents', `Lockdown & Incidents (${incidents.length})`],
                 ['operations', 'Centres & Release Requests'],
+                ['centres_offline', '500 Centres & Offline'],
+                ['qbank', 'Question Bank & Paper Gen'],
                 ['users', 'Trustees & Directory'],
                 ['audit', 'Policies & Audit Trail'],
               ] as const
@@ -686,6 +929,124 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
 
           {tab === 'incidents' && (
             <div className="space-y-6">
+              <div className="rounded-2xl border border-stone-200 bg-white p-6 space-y-4">
+                <div>
+                  <h2 className="text-base font-semibold">Paper Detection &amp; Leak Forensics</h2>
+                  <p className="mt-1 text-xs text-stone-600">
+                    Detect whether a suspected leaked copy matches a sealed examination paper (via SHA-256 fingerprint)
+                    or trace a leaked forensic watermark / question code (e.g. <span className="font-mono">WM-TAG</span>{' '}
+                    or <span className="font-mono">TAG-Q1</span>) back to the candidate &amp; centre without exposing
+                    stored plaintext.
+                  </p>
+                </div>
+
+                <form onSubmit={handleDetectPaper} className="space-y-3">
+                  <div className="grid gap-3 md:grid-cols-3">
+                    <div className="md:col-span-2">
+                      <label className="mb-1 block text-xs font-medium text-stone-700">
+                        Forensic Watermark Tag, Question Code, SHA-256 Hash, or Suspected Text
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={4}
+                        value={detectQuery}
+                        onChange={(e) => setDetectQuery(e.target.value)}
+                        placeholder="e.g. 9F4A12C8E301B7D2-Q1 or 64-char SHA-256 digest"
+                        className="w-full rounded-lg border border-stone-300 px-3 py-2 font-mono text-xs outline-none focus:border-stone-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-stone-700">
+                        Or Hash Local File (Browser-Side)
+                      </label>
+                      <input
+                        type="file"
+                        onChange={(e) => handleComputeFileFingerprint(e.target.files?.[0])}
+                        className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs file:mr-2 file:rounded-md file:border-0 file:bg-stone-100 file:px-2 file:py-1 file:text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <label className="inline-flex items-center gap-2 text-xs text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={triggerLockdownOnMatch}
+                        onChange={(e) => setTriggerLockdownOnMatch(e.target.checked)}
+                      />
+                      Trigger Emergency Lockdown automatically if a leak match is detected
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="rounded-lg bg-stone-900 px-4 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+                    >
+                      {busy ? 'Scanning...' : 'Detect Paper / Trace Source'}
+                    </button>
+                  </div>
+                </form>
+
+                {detectResult && (
+                  <div
+                    className={`rounded-xl border p-4 text-xs space-y-1.5 ${
+                      detectResult.matched
+                        ? 'border-red-200 bg-red-50 text-red-900'
+                        : 'border-stone-200 bg-stone-50 text-stone-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <strong>
+                        {detectResult.matched
+                          ? `MATCH DETECTED (${detectResult.matchType})`
+                          : 'No Matching Sealed Paper or Watermark Found'}
+                      </strong>
+                      {detectResult.lockdownTriggered && (
+                        <StatusBadge tone="danger">LOCKDOWN: {detectResult.lockdownIncidentId}</StatusBadge>
+                      )}
+                    </div>
+                    {detectResult.attribution && (
+                      <div className="space-y-1 pt-1">
+                        <div>
+                          <strong>Attributed Student:</strong> {detectResult.attribution.studentName} (
+                          <span className="font-mono">{detectResult.attribution.registrationNumber}</span>)
+                        </div>
+                        <div>
+                          <strong>Centre:</strong> {detectResult.attribution.centreCode} —{' '}
+                          {detectResult.attribution.centreName}
+                        </div>
+                        <div>
+                          <strong>Examination:</strong> {detectResult.attribution.examCode} (
+                          {detectResult.attribution.examTitle}) · Paper v{detectResult.attribution.versionNumber} ·
+                          State: <strong>{detectResult.attribution.lifecycleState}</strong>
+                        </div>
+                        <div className="text-[11px] opacity-80">
+                          Token Issued: {new Date(detectResult.attribution.issuedAt).toLocaleString()} · Access Count:{' '}
+                          {detectResult.attribution.useCount}
+                        </div>
+                      </div>
+                    )}
+                    {detectResult.examination && (
+                      <div className="space-y-1 pt-1">
+                        <div>
+                          <strong>Matched Examination:</strong> {detectResult.examination.examCode} —{' '}
+                          {detectResult.examination.examTitle} (Paper v{detectResult.examination.versionNumber})
+                        </div>
+                        <div>
+                          <strong>Lifecycle State:</strong> {detectResult.examination.lifecycleState} ·{' '}
+                          <span className="font-mono">{detectResult.sha256}</span>
+                        </div>
+                      </div>
+                    )}
+                    {!detectResult.matched && detectResult.checkedSha256 && (
+                      <div className="font-mono text-[11px] text-stone-500">
+                        Checked SHA-256: {detectResult.checkedSha256}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="grid gap-6 md:grid-cols-2">
                 <div className="rounded-2xl border border-stone-200 bg-white p-6 space-y-3">
                   <h2 className="text-base font-semibold">Tamper &amp; Integrity Verification</h2>
@@ -700,6 +1061,21 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
                   >
                     Run Paper Integrity Scan Now
                   </button>
+                  {scanResults.length > 0 && (
+                    <div className="mt-3 space-y-2 border-t border-stone-100 pt-3 text-xs">
+                      {scanResults.map((sr) => (
+                        <div key={sr.examId} className="flex items-center justify-between rounded-lg border border-stone-200 px-3 py-2">
+                          <span>
+                            <strong className="font-mono">{sr.examCode ?? sr.examId}</strong> v{sr.versionNumber ?? 1}{' '}
+                            ({sr.lifecycleState})
+                          </span>
+                          <StatusBadge tone={sr.valid ? 'success' : 'danger'}>
+                            {sr.valid ? 'INTACT' : 'TAMPERED / LOCKED'}
+                          </StatusBadge>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <form
@@ -888,6 +1264,565 @@ export function AdminPortal({ onBack }: { onBack: () => void }) {
                   Create Release Request
                 </button>
               </form>
+            </div>
+          )}
+
+          {tab === 'centres_offline' && (
+            <div className="space-y-6">
+              {centreSummary && (
+                <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+                  <div className="rounded-2xl border border-stone-200 bg-white p-5">
+                    <div className="text-xs text-stone-500">Registered Centres</div>
+                    <div className="mt-1 text-2xl font-semibold">
+                      {centreSummary.totalCentres} / {centreSummary.maxCentres}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-stone-200 bg-white p-5">
+                    <div className="text-xs text-stone-500">Online Centres (80%)</div>
+                    <div className="mt-1 text-2xl font-semibold">{centreSummary.onlineCentres} / 400</div>
+                  </div>
+                  <div className="rounded-2xl border border-stone-200 bg-white p-5">
+                    <div className="text-xs text-stone-500">Offline-Capable (20%)</div>
+                    <div className="mt-1 text-2xl font-semibold">
+                      {centreSummary.offlineCapableCentres} / {centreSummary.targetOfflineCapableCentres}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-stone-200 bg-white p-5">
+                    <div className="text-xs text-stone-500">500-Centre Split Check</div>
+                    <div className="mt-2">
+                      <StatusBadge tone={centreSummary.is500CentreSplitCompliant ? 'success' : 'neutral'}>
+                        {centreSummary.is500CentreSplitCompliant ? '400/100 Compliant' : 'Partial / Custom'}
+                      </StatusBadge>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {issuedCredSecret && (
+                <div className="rounded-2xl border border-amber-300 bg-amber-50 p-5 text-xs text-amber-950 space-y-1.5">
+                  <div className="font-semibold">
+                    One-Time Centre Credential Issued for {issuedCredSecret.centreCode} (Store securely; never logged)
+                  </div>
+                  <div>
+                    Credential ID: <span className="font-mono">{issuedCredSecret.credentialId}</span>
+                  </div>
+                  <div className="break-all">
+                    Secret: <span className="font-mono">{issuedCredSecret.rawSecret}</span>
+                  </div>
+                  {issuedCredSecret.offlineCertB64 && (
+                    <div className="break-all">
+                      Signed Offline Cert: <span className="font-mono">{issuedCredSecret.offlineCertB64}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="rounded-2xl border border-stone-200 bg-white p-6">
+                <h2 className="mb-3 text-base font-semibold">Centre Registry &amp; Unique Credentials (Showing up to 100)</h2>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-stone-200 text-stone-500">
+                        <th className="pb-2">Code</th>
+                        <th className="pb-2">Name / Location</th>
+                        <th className="pb-2">Mode</th>
+                        <th className="pb-2">Status</th>
+                        <th className="pb-2">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100">
+                      {managedCentres.map((c) => (
+                        <tr key={c.id}>
+                          <td className="py-2 font-mono font-medium">{c.code}</td>
+                          <td className="py-2">
+                            {c.name} · <span className="text-stone-500">{c.location}</span>
+                          </td>
+                          <td className="py-2">
+                            <StatusBadge tone={c.connectivity_mode === 'OFFLINE_CAPABLE' ? 'warning' : 'neutral'}>
+                              {c.connectivity_mode}
+                            </StatusBadge>
+                          </td>
+                          <td className="py-2">
+                            <StatusBadge tone={c.status === 'active' ? 'success' : 'danger'}>{c.status}</StatusBadge>
+                          </td>
+                          <td className="py-2 flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setError(null);
+                                try {
+                                  await apiRequest(`/api/admin/centres/${c.id}/connectivity`, {
+                                    method: 'PATCH',
+                                    body: {
+                                      connectivityMode:
+                                        c.connectivity_mode === 'ONLINE' ? 'OFFLINE_CAPABLE' : 'ONLINE',
+                                    },
+                                  });
+                                  await loadScalePanels();
+                                } catch (err) {
+                                  setError(err instanceof ApiError ? err.message : 'Mode update failed.');
+                                }
+                              }}
+                              className="rounded border border-stone-300 px-2 py-1 hover:bg-stone-50"
+                            >
+                              Toggle Mode
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setError(null);
+                                try {
+                                  await apiRequest(`/api/admin/centres/${c.id}/status`, {
+                                    method: 'PATCH',
+                                    body: { status: c.status === 'active' ? 'suspended' : 'active' },
+                                  });
+                                  await loadScalePanels();
+                                } catch (err) {
+                                  setError(err instanceof ApiError ? err.message : 'Status update failed.');
+                                }
+                              }}
+                              className="rounded border border-stone-300 px-2 py-1 hover:bg-stone-50"
+                            >
+                              {c.status === 'active' ? 'Suspend' : 'Activate'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setError(null);
+                                try {
+                                  const cred = await apiRequest<{
+                                    centreCode: string;
+                                    credentialId: string;
+                                    rawSecret: string;
+                                    offlineCertB64: string | null;
+                                  }>(`/api/admin/centres/${c.id}/credentials`, { method: 'POST', body: {} });
+                                  setIssuedCredSecret(cred);
+                                  await loadScalePanels();
+                                } catch (err) {
+                                  setError(err instanceof ApiError ? err.message : 'Credential issue failed.');
+                                }
+                              }}
+                              className="rounded bg-stone-900 px-2 py-1 text-white hover:bg-stone-800"
+                            >
+                              Issue Credential
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {centreCreds.length > 0 && (
+                  <div className="mt-4 border-t border-stone-100 pt-3">
+                    <div className="mb-2 text-xs font-semibold text-stone-700">Active &amp; Revoked Centre Credentials</div>
+                    <div className="grid gap-2 sm:grid-cols-2 text-xs">
+                      {centreCreds.slice(0, 10).map((cr) => (
+                        <div key={cr.id} className="flex items-center justify-between rounded border border-stone-100 p-2">
+                          <div>
+                            <span className="font-mono font-medium">{cr.centre_code}</span> · {cr.secret_prefix}… ({cr.connectivity_mode})
+                          </div>
+                          {cr.revoked_at ? (
+                            <StatusBadge tone="danger">revoked</StatusBadge>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await apiRequest(`/api/admin/centre-credentials/${cr.id}/revoke`, {
+                                  method: 'POST',
+                                  body: { reason: 'Admin revocation' },
+                                });
+                                await loadScalePanels();
+                              }}
+                              className="text-red-700 underline"
+                            >
+                              Revoke
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-2xl border border-stone-200 bg-white p-6 space-y-4">
+                <div>
+                  <h2 className="text-base font-semibold">Offline Release Authorization (Max 200 Bytes Ed25519)</h2>
+                  <p className="mt-1 text-xs text-stone-600">
+                    Issues a compact 137-byte raw / 183-byte serialized Ed25519 payload strictly for OFFLINE_CAPABLE
+                    centres after 3-of-5 trustee authorization.
+                  </p>
+                </div>
+                <div className="grid gap-3 md:grid-cols-3">
+                  <select
+                    value={offlineIssueForm.examId}
+                    onChange={(e) => setOfflineIssueForm({ ...offlineIssueForm, examId: e.target.value })}
+                    className="rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                  >
+                    {dashboard.exams.map((ex) => (
+                      <option key={ex.id} value={ex.id}>
+                        {ex.exam_code} — {ex.title}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={offlineIssueForm.centreId}
+                    onChange={(e) => setOfflineIssueForm({ ...offlineIssueForm, centreId: e.target.value })}
+                    className="rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                  >
+                    <option value="">Select OFFLINE_CAPABLE centre</option>
+                    {managedCentres
+                      .filter((c) => c.connectivity_mode === 'OFFLINE_CAPABLE')
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.code} — {c.name}
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!offlineIssueForm.examId || !offlineIssueForm.centreId}
+                    onClick={async () => {
+                      setError(null);
+                      try {
+                        const res = await apiRequest<NonNullable<typeof issuedOfflinePayload>>(
+                          '/api/admin/offline-releases/issue',
+                          { method: 'POST', body: offlineIssueForm }
+                        );
+                        setIssuedOfflinePayload(res);
+                        setInfo(
+                          `Offline release payload issued (${res.rawBytesLength}B binary / ${res.serializedBytesLength}B base64url <= 200B).`
+                        );
+                        await loadScalePanels();
+                      } catch (err) {
+                        setError(err instanceof ApiError ? err.message : 'Offline release issue failed.');
+                      }
+                    }}
+                    className="rounded-lg bg-stone-900 px-4 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+                  >
+                    Issue &lt;=200B Release Payload
+                  </button>
+                </div>
+
+                {issuedOfflinePayload && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-950 space-y-1">
+                    <div>
+                      <strong>Payload Size:</strong> {issuedOfflinePayload.rawBytesLength} raw binary bytes ·{' '}
+                      {issuedOfflinePayload.serializedBytesLength} base64url bytes (limit: 200)
+                    </div>
+                    <div className="break-all font-mono">{issuedOfflinePayload.payloadB64u}</div>
+                  </div>
+                )}
+
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div>
+                    <h3 className="mb-2 text-xs font-semibold text-stone-700">Issued Offline Authorizations</h3>
+                    <div className="space-y-2 text-xs">
+                      {offlineAuths.map((a) => (
+                        <div key={a.id} className="rounded-lg border border-stone-100 p-2.5 flex justify-between">
+                          <div>
+                            <div className="font-medium">
+                              {a.centre_code} · {a.exam_code} (v{a.paper_version_number})
+                            </div>
+                            <div className="text-stone-500">{a.payload_bytes} bytes · Exp {new Date(a.expires_at).toLocaleTimeString()}</div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <StatusBadge tone={a.revoked_at ? 'danger' : a.used_at ? 'neutral' : 'success'}>
+                              {a.revoked_at ? 'revoked' : a.used_at ? 'used' : 'active'}
+                            </StatusBadge>
+                            {!a.revoked_at && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiRequest(`/api/admin/offline-releases/${a.id}/revoke`, {
+                                    method: 'POST',
+                                    body: { reason: 'Admin revocation' },
+                                  });
+                                  await loadScalePanels();
+                                }}
+                                className="text-red-700 underline"
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <h3 className="mb-2 text-xs font-semibold text-stone-700">Offline Audit Synchronization</h3>
+                    <div className="space-y-2 text-xs">
+                      {offlineSyncEvents.map((ev) => (
+                        <div key={ev.event_id} className="rounded-lg border border-stone-100 p-2.5 flex justify-between">
+                          <div>
+                            <div className="font-mono">{ev.centre_code} · {ev.event_type}</div>
+                            {ev.conflict_reason && <div className="text-red-700">{ev.conflict_reason}</div>}
+                          </div>
+                          <StatusBadge
+                            tone={ev.sync_status === 'accepted' ? 'success' : 'danger'}
+                          >
+                            {ev.sync_status}
+                          </StatusBadge>
+                        </div>
+                      ))}
+                      {offlineSyncEvents.length === 0 && (
+                        <div className="text-stone-500">No offline audit events synchronized yet.</div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'qbank' && (
+            <div className="space-y-6">
+              {qbOverview && (
+                <div className="grid grid-cols-2 gap-4 md:grid-cols-5">
+                  <div className="rounded-2xl border border-stone-200 bg-white p-4">
+                    <div className="text-xs text-stone-500">Total Submissions</div>
+                    <div className="mt-1 text-xl font-semibold">
+                      {qbOverview.totalSubmissions} / {qbOverview.maxTotalCapacity}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-stone-200 bg-white p-4">
+                    <div className="text-xs text-stone-500">Approved Bank</div>
+                    <div className="mt-1 text-xl font-semibold">
+                      {qbOverview.approvedCount} / {qbOverview.minApprovedBankTarget}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-stone-200 bg-white p-4">
+                    <div className="text-xs text-stone-500">Pending Review</div>
+                    <div className="mt-1 text-xl font-semibold">{qbOverview.submittedCount}</div>
+                  </div>
+                  <div className="rounded-2xl border border-stone-200 bg-white p-4">
+                    <div className="text-xs text-stone-500">Rejected / Archived</div>
+                    <div className="mt-1 text-xl font-semibold">
+                      {qbOverview.rejectedCount} / {qbOverview.archivedCount}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-stone-200 bg-white p-4">
+                    <div className="text-xs text-stone-500">Active Setters</div>
+                    <div className="mt-1 text-xl font-semibold">
+                      {qbOverview.settersCount} / {qbOverview.maxSetters}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-2xl border border-stone-200 bg-white p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold">10 Topics &amp; 90-Question Paper Generator</h2>
+                    <p className="text-xs text-stone-600">
+                      Enforces 10 topics × 9 questions (90 total), 1 mark/question (90 marks), and max 6/setter (at
+                      least 15 distinct setters).
+                    </p>
+                  </div>
+                  {(!qbOverview || qbOverview.topicsCount < 10) && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await apiRequest('/api/admin/topics/init', { method: 'POST', body: {} });
+                        setInfo('Initialized 10 examination topics.');
+                        await loadScalePanels();
+                      }}
+                      className="rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium hover:bg-stone-50"
+                    >
+                      Initialize 10 Topics
+                    </button>
+                  )}
+                </div>
+
+                {qbOverview && (
+                  <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-5 text-xs">
+                    {qbOverview.topicsBreakdown.map((t) => (
+                      <div key={t.topicId} className="rounded-lg border border-stone-100 p-2.5">
+                        <div className="font-medium">{t.code}</div>
+                        <div className="truncate text-stone-600">{t.name}</div>
+                        <div className="mt-1 font-mono text-stone-800">
+                          {t.approved} approved / {t.total} total
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-3 pt-2">
+                  <select
+                    value={genExamId}
+                    onChange={(e) => setGenExamId(e.target.value)}
+                    className="rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                  >
+                    {dashboard.exams.map((ex) => (
+                      <option key={ex.id} value={ex.id}>
+                        {ex.exam_code} — {ex.title}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!genExamId}
+                    onClick={async () => {
+                      setError(null);
+                      try {
+                        const res = await apiRequest<{ validationReport: NonNullable<typeof genReport> }>(
+                          '/api/admin/papers/generate',
+                          { method: 'POST', body: { examId: genExamId } }
+                        );
+                        setGenReport(res.validationReport);
+                        setInfo('90-question paper generated, validated, and AES-256-GCM encrypted.');
+                        await loadDashboard();
+                      } catch (err) {
+                        setError(err instanceof ApiError ? err.message : 'Paper generation failed.');
+                      }
+                    }}
+                    className="rounded-lg bg-stone-900 px-4 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+                  >
+                    Generate Validated 90-Question Paper
+                  </button>
+                </div>
+
+                {genReport && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-950 space-y-1">
+                    <div className="font-semibold">
+                      Validation Report: {genReport.valid ? 'PASSED' : 'FAILED'} (Encrypted v{genReport.versionNumber})
+                    </div>
+                    <div>
+                      Questions: {genReport.totalQuestions} · Total Marks: {genReport.totalMarks} · Distinct Topics:{' '}
+                      {genReport.distinctTopics} · Distinct Setters: {genReport.distinctSetters} · Max/Setter:{' '}
+                      {genReport.maxQuestionsByAnySetter}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid gap-6 md:grid-cols-2">
+                <div className="rounded-2xl border border-stone-200 bg-white p-6 space-y-3">
+                  <h2 className="text-base font-semibold">Register Independent Setter (Max 45)</h2>
+                  <div className="grid gap-2 sm:grid-cols-2 text-xs">
+                    <input
+                      placeholder="Setter Code (e.g. SETTER-01)"
+                      value={setterForm.setterCode}
+                      onChange={(e) => setSetterForm({ ...setterForm, setterCode: e.target.value })}
+                      className="rounded-lg border border-stone-300 px-3 py-2"
+                    />
+                    <input
+                      placeholder="Username"
+                      value={setterForm.username}
+                      onChange={(e) => setSetterForm({ ...setterForm, username: e.target.value })}
+                      className="rounded-lg border border-stone-300 px-3 py-2"
+                    />
+                    <input
+                      placeholder="Full Name"
+                      value={setterForm.fullName}
+                      onChange={(e) => setSetterForm({ ...setterForm, fullName: e.target.value })}
+                      className="rounded-lg border border-stone-300 px-3 py-2"
+                    />
+                    <input
+                      placeholder="Phone (+91...)"
+                      value={setterForm.phone}
+                      onChange={(e) => setSetterForm({ ...setterForm, phone: e.target.value })}
+                      className="rounded-lg border border-stone-300 px-3 py-2"
+                    />
+                    <input
+                      placeholder="Specialty"
+                      value={setterForm.subjectSpecialty}
+                      onChange={(e) => setSetterForm({ ...setterForm, subjectSpecialty: e.target.value })}
+                      className="rounded-lg border border-stone-300 px-3 py-2"
+                    />
+                    <input
+                      type="password"
+                      placeholder="Password (min 10 chars)"
+                      value={setterForm.password}
+                      onChange={(e) => setSetterForm({ ...setterForm, password: e.target.value })}
+                      className="rounded-lg border border-stone-300 px-3 py-2"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setError(null);
+                      try {
+                        await apiRequest('/api/admin/setters', { method: 'POST', body: setterForm });
+                        setSetterForm({
+                          username: '',
+                          fullName: '',
+                          phone: '',
+                          password: '',
+                          setterCode: '',
+                          subjectSpecialty: '',
+                        });
+                        setInfo('Question setter registered.');
+                        await loadScalePanels();
+                      } catch (err) {
+                        setError(err instanceof ApiError ? err.message : 'Failed to register setter.');
+                      }
+                    }}
+                    className="rounded-lg bg-stone-900 px-4 py-2 text-xs font-medium text-white hover:bg-stone-800"
+                  >
+                    Register Setter
+                  </button>
+                  <div className="max-h-48 overflow-y-auto space-y-1.5 pt-2 text-xs">
+                    {settersList.map((s) => (
+                      <div key={s.setter_id} className="flex items-center justify-between rounded border border-stone-100 p-2">
+                        <div>
+                          <span className="font-mono font-medium">{s.setter_code}</span> · {s.full_name} (
+                          {s.total_submissions}/75)
+                        </div>
+                        <StatusBadge tone={s.status === 'active' ? 'success' : 'danger'}>{s.status}</StatusBadge>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-stone-200 bg-white p-6 space-y-3">
+                  <h2 className="text-base font-semibold">Question Submission Review Queue</h2>
+                  <div className="max-h-80 overflow-y-auto space-y-2 text-xs">
+                    {bankQuestions.map((q) => (
+                      <div key={q.id} className="rounded-lg border border-stone-100 p-2.5 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono font-medium">
+                            {q.question_code} · {q.topic_code}
+                          </span>
+                          <StatusBadge
+                            tone={
+                              q.approval_status === 'approved'
+                                ? 'success'
+                                : q.approval_status === 'rejected'
+                                  ? 'danger'
+                                  : 'neutral'
+                            }
+                          >
+                            {q.approval_status}
+                          </StatusBadge>
+                        </div>
+                        <div className="text-stone-700">{q.question_text}</div>
+                        <div className="flex gap-2 pt-1">
+                          {(['approved', 'rejected', 'archived'] as const).map((dec) => (
+                            <button
+                              key={dec}
+                              type="button"
+                              onClick={async () => {
+                                await apiRequest(`/api/admin/questions/${q.id}/review`, {
+                                  method: 'POST',
+                                  body: { decision: dec },
+                                });
+                                await loadScalePanels();
+                              }}
+                              className="rounded border border-stone-300 px-2 py-0.5 hover:bg-stone-50"
+                            >
+                              {dec}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 

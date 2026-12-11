@@ -24,6 +24,30 @@ export function openDatabase(sqlitePath: string): DatabaseSync {
 }
 
 export function applyMigrations(db: DatabaseSync): void {
+  const existingTables = new Set(
+    (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as Array<{ name: string }>
+    ).map((r) => r.name)
+  );
+
+  // Add new columns to pre-existing tables before schema.sql creates indexes on them
+  if (existingTables.has('centres')) {
+    const centreCols = new Set(
+      (db.prepare('PRAGMA table_info(centres)').all() as Array<{ name: string }>).map((c) => c.name)
+    );
+    if (!centreCols.has('connectivity_mode')) {
+      db.exec("ALTER TABLE centres ADD COLUMN connectivity_mode TEXT NOT NULL DEFAULT 'ONLINE';");
+    }
+    if (!centreCols.has('status')) {
+      db.exec("ALTER TABLE centres ADD COLUMN status TEXT NOT NULL DEFAULT 'active';");
+    }
+    if (!centreCols.has('assigned_exam_id')) {
+      db.exec('ALTER TABLE centres ADD COLUMN assigned_exam_id TEXT;');
+    }
+  }
+
   const sql = fs.readFileSync(SCHEMA_PATH, 'utf8');
   db.exec(sql);
 
@@ -50,6 +74,54 @@ export function applyMigrations(db: DatabaseSync): void {
   }
   if (!userColNames.has('password_setup_required')) {
     db.exec('ALTER TABLE users ADD COLUMN password_setup_required INTEGER NOT NULL DEFAULT 0;');
+  }
+
+  // Upgrade existing users table CHECK constraint if 'setter' role is not yet permitted
+  const usersDdl = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+    .get() as { sql: string } | undefined;
+  if (usersDdl && !usersDdl.sql.includes("'setter'")) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      runInTransaction(db, () => {
+        db.exec(`
+          CREATE TABLE users_migrated (
+            id TEXT PRIMARY KEY,
+            role TEXT NOT NULL CHECK (role IN ('student', 'conductor', 'trustee', 'admin', 'setter')),
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            email TEXT,
+            phone_e164 TEXT NOT NULL UNIQUE,
+            phone_verified INTEGER NOT NULL DEFAULT 0 CHECK (phone_verified IN (0, 1)),
+            password_hash TEXT NOT NULL,
+            password_setup_required INTEGER NOT NULL DEFAULT 0 CHECK (password_setup_required IN (0, 1)),
+            mfa_secret_enc TEXT,
+            mfa_enabled INTEGER NOT NULL DEFAULT 0 CHECK (mfa_enabled IN (0, 1)),
+            centre_id TEXT REFERENCES centres(id) ON DELETE RESTRICT,
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'locked')),
+            failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+            locked_until TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          INSERT INTO users_migrated (
+            id, role, username, full_name, email, phone_e164, phone_verified,
+            password_hash, password_setup_required, mfa_secret_enc, mfa_enabled,
+            centre_id, status, failed_login_attempts, locked_until, created_at, updated_at
+          )
+          SELECT
+            id, role, username, full_name, email, phone_e164, phone_verified,
+            password_hash, password_setup_required, mfa_secret_enc, mfa_enabled,
+            centre_id, status, failed_login_attempts, locked_until, created_at, updated_at
+          FROM users;
+          DROP TABLE users;
+          ALTER TABLE users_migrated RENAME TO users;
+          CREATE INDEX IF NOT EXISTS idx_users_role_centre ON users(role, centre_id);
+        `);
+      });
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
   }
 }
 

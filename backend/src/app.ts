@@ -20,6 +20,9 @@ import { ConductorService } from './modules/conductor/conductorService.js';
 import { OtpService } from './modules/otp/otpService.js';
 import { createSmsProvider, type ISmsProvider } from './modules/otp/smsProvider.js';
 import { PaperService } from './modules/paper/paperService.js';
+import { CentreManagementService } from './modules/centres/centreManagementService.js';
+import { OfflineReleaseService } from './modules/offline/offlineReleaseService.js';
+import { QuestionBankService } from './modules/questionBank/questionBankService.js';
 import { LeakDetectionService } from './modules/security/leakDetectionService.js';
 import { LockdownService } from './modules/security/lockdownService.js';
 import { NotificationService } from './modules/security/notificationService.js';
@@ -41,6 +44,9 @@ export interface AppServices {
   notificationService: NotificationService;
   lockdownService: LockdownService;
   leakDetectionService: LeakDetectionService;
+  centreManagementService: CentreManagementService;
+  questionBankService: QuestionBankService;
+  offlineReleaseService: OfflineReleaseService;
 }
 
 export interface CreateAppOptions {
@@ -67,9 +73,20 @@ export function buildServices(db: DatabaseSync, config: AppConfig, customSms?: I
   const studentService = new StudentService(db, config, trusteeService, paperService, audit);
   const conductorService = new ConductorService(db, trusteeService, audit);
   const adminService = new AdminService(db, config, authService, otpService, smsProvider, audit);
+  const centreManagementService = new CentreManagementService(db, config, audit);
+  const questionBankService = new QuestionBankService(db, config, audit, paperService);
+  const offlineReleaseService = new OfflineReleaseService(
+    db,
+    config,
+    audit,
+    centreManagementService,
+    trusteeService,
+    paperService
+  );
 
   paperService.attachLockdownService(lockdownService);
   trusteeService.attachLockdownService(lockdownService);
+  offlineReleaseService.attachLockdownService(lockdownService);
   studentService.attachLeakDetection(leakDetectionService);
   conductorService.attachSecurityServices(leakDetectionService, lockdownService);
 
@@ -88,6 +105,9 @@ export function buildServices(db: DatabaseSync, config: AppConfig, customSms?: I
     notificationService,
     lockdownService,
     leakDetectionService,
+    centreManagementService,
+    questionBankService,
+    offlineReleaseService,
   };
 }
 
@@ -105,6 +125,9 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
     notificationService,
     lockdownService,
     leakDetectionService,
+    centreManagementService,
+    questionBankService,
+    offlineReleaseService,
   } = services;
   const app = express();
 
@@ -333,6 +356,34 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
         ipAddress: req.ip ?? 'unknown',
       });
       res.json({ activated: true, ...activated });
+    })
+  );
+
+  app.post(
+    '/api/auth/setter/login',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const body = z
+        .object({
+          identifier: z.string().min(2).max(60),
+          password: z.string().min(1).max(128),
+        })
+        .parse(req.body);
+
+      const result = await authService.loginSetter({
+        identifier: body.identifier,
+        password: body.password,
+        ipAddress: req.ip ?? 'unknown',
+        userAgent: req.get('user-agent') ?? 'unknown',
+      });
+
+      setSessionCookie(res, result.session.rawSessionToken, config);
+      res.json({
+        role: 'setter',
+        fullName: result.user.full_name,
+        setterCode: result.setter.setter_code,
+        csrfToken: result.session.csrfSecret,
+      });
     })
   );
 
@@ -752,10 +803,165 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
         code: z.string().min(2).max(20),
         name: z.string().min(2).max(120),
         location: z.string().min(2).max(160),
+        connectivityMode: z.enum(['ONLINE', 'OFFLINE_CAPABLE']).optional(),
+        assignedExamId: z.string().uuid().nullable().optional(),
       })
       .parse(req.body);
-    res.status(201).json(adminService.createCentre({ ...body, actorUserId: req.auth!.userId }));
+    res.status(201).json(
+      centreManagementService.registerCentre({
+        code: body.code,
+        name: body.name,
+        location: body.location,
+        connectivityMode: body.connectivityMode,
+        assignedExamId: body.assignedExamId ?? null,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      })
+    );
   });
+
+  app.get('/api/admin/centres', requireAuth, requireRole('admin'), requireMfaVerified, (req, res) => {
+    const mode = req.query.connectivityMode as 'ONLINE' | 'OFFLINE_CAPABLE' | undefined;
+    const status = req.query.status as 'active' | 'suspended' | undefined;
+    const limit = req.query.limit ? Number(req.query.limit) : 100;
+    const offset = req.query.offset ? Number(req.query.offset) : 0;
+    res.json({
+      summary: centreManagementService.getDeploymentSummary(),
+      centres: centreManagementService.listCentres({ connectivityMode: mode, status, limit, offset }),
+    });
+  });
+
+  app.post(
+    '/api/admin/centres/batch',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const body = z
+        .object({
+          centres: z
+            .array(
+              z.object({
+                code: z.string().min(2).max(20),
+                name: z.string().min(2).max(120),
+                location: z.string().min(2).max(160),
+                connectivityMode: z.enum(['ONLINE', 'OFFLINE_CAPABLE']).optional(),
+                assignedExamId: z.string().uuid().nullable().optional(),
+              })
+            )
+            .min(1)
+            .max(500),
+        })
+        .parse(req.body);
+      const created = centreManagementService.registerCentresBatch({
+        centres: body.centres,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.status(201).json({ count: created.length, summary: centreManagementService.getDeploymentSummary() });
+    }
+  );
+
+  app.patch(
+    '/api/admin/centres/:centreId/connectivity',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const centreId = z.string().uuid().parse(req.params.centreId);
+      const body = z.object({ connectivityMode: z.enum(['ONLINE', 'OFFLINE_CAPABLE']) }).parse(req.body);
+      centreManagementService.setCentreConnectivityMode({
+        centreId,
+        connectivityMode: body.connectivityMode,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.json({ updated: true, summary: centreManagementService.getDeploymentSummary() });
+    }
+  );
+
+  app.patch(
+    '/api/admin/centres/:centreId/status',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const centreId = z.string().uuid().parse(req.params.centreId);
+      const body = z.object({ status: z.enum(['active', 'suspended']) }).parse(req.body);
+      centreManagementService.setCentreStatus({
+        centreId,
+        status: body.status,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.json({ updated: true });
+    }
+  );
+
+  app.patch(
+    '/api/admin/centres/:centreId/exam',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const centreId = z.string().uuid().parse(req.params.centreId);
+      const body = z.object({ examId: z.string().uuid().nullable() }).parse(req.body);
+      centreManagementService.assignExamToCentre({
+        centreId,
+        examId: body.examId,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.json({ updated: true });
+    }
+  );
+
+  app.post(
+    '/api/admin/centres/:centreId/credentials',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const centreId = z.string().uuid().parse(req.params.centreId);
+      const body = z.object({ ttlHours: z.number().int().min(1).max(8760).optional() }).parse(req.body ?? {});
+      const issued = centreManagementService.issueCentreCredential({
+        centreId,
+        ttlHours: body.ttlHours,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.status(201).json(issued);
+    }
+  );
+
+  app.get('/api/admin/centre-credentials', requireAuth, requireRole('admin'), requireMfaVerified, (req, res) => {
+    const centreId = typeof req.query.centreId === 'string' ? z.string().uuid().parse(req.query.centreId) : undefined;
+    res.json({ credentials: centreManagementService.listCentreCredentials(centreId) });
+  });
+
+  app.post(
+    '/api/admin/centre-credentials/:credentialId/revoke',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const credentialId = z.string().uuid().parse(req.params.credentialId);
+      const body = z.object({ reason: z.string().min(3).max(200) }).parse(req.body);
+      centreManagementService.revokeCentreCredential({
+        credentialId,
+        reason: body.reason,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.json({ revoked: true });
+    }
+  );
 
   app.post('/api/admin/exams', requireAuth, requireRole('admin'), requireMfaVerified, requireCsrf, (req, res) => {
     const body = z
@@ -945,6 +1151,30 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
   );
 
   app.post(
+    '/api/admin/security/detect-paper',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    asyncHandler(async (req, res) => {
+      const body = z
+        .object({
+          query: z.string().min(4).max(50000),
+          triggerLockdownOnMatch: z.boolean().optional(),
+        })
+        .parse(req.body);
+
+      const detection = await paperService.detectLeakedOrTamperedPaper({
+        query: body.query,
+        triggerLockdownOnMatch: body.triggerLockdownOnMatch,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.json(detection);
+    })
+  );
+
+  app.post(
     '/api/admin/security/lockdown',
     requireAuth,
     requireRole('admin'),
@@ -1008,6 +1238,371 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
       );
     }
   );
+
+  // ---------------------------------------------------------------------------
+  // QUESTION SETTER PORTAL ROUTES (ISOLATED BY SETTER IDENTITY, NO SELF-APPROVAL)
+  // ---------------------------------------------------------------------------
+  app.get('/api/setter/profile', requireAuth, requireRole('setter'), (req, res) => {
+    const data = questionBankService.listOwnSubmissions(req.auth!.userId);
+    const topics = questionBankService.listTopics();
+    res.json({ ...data, topics });
+  });
+
+  app.post('/api/setter/questions', requireAuth, requireRole('setter'), requireCsrf, (req, res) => {
+    const body = z
+      .object({
+        topicId: z.string().uuid(),
+        questionText: z.string().min(8).max(2000),
+        optionA: z.string().min(1).max(500),
+        optionB: z.string().min(1).max(500),
+        optionC: z.string().min(1).max(500),
+        optionD: z.string().min(1).max(500),
+        correctAnswer: z.enum(['A', 'B', 'C', 'D']),
+        difficulty: z.enum(['easy', 'medium', 'hard']),
+        marks: z.number().int().optional(),
+      })
+      .parse(req.body);
+
+    const created = questionBankService.submitQuestion({
+      actorUserId: req.auth!.userId,
+      ...body,
+    });
+    res.status(201).json(created);
+  });
+
+  app.put('/api/setter/questions/:questionId', requireAuth, requireRole('setter'), requireCsrf, (req, res) => {
+    const questionId = z.string().uuid().parse(req.params.questionId);
+    const body = z
+      .object({
+        questionText: z.string().min(8).max(2000),
+        optionA: z.string().min(1).max(500),
+        optionB: z.string().min(1).max(500),
+        optionC: z.string().min(1).max(500),
+        optionD: z.string().min(1).max(500),
+        correctAnswer: z.enum(['A', 'B', 'C', 'D']),
+        difficulty: z.enum(['easy', 'medium', 'hard']),
+      })
+      .parse(req.body);
+
+    questionBankService.editOwnQuestion({
+      actorUserId: req.auth!.userId,
+      questionId,
+      ...body,
+    });
+    res.json({ updated: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // ADMIN QUESTION BANK, SETTER MANAGEMENT, PAPER GENERATION & OFFLINE RELEASE
+  // ---------------------------------------------------------------------------
+  app.get('/api/admin/question-bank/overview', requireAuth, requireRole('admin'), requireMfaVerified, (_req, res) => {
+    res.json(questionBankService.getQuestionBankOverview());
+  });
+
+  app.put(
+    '/api/admin/question-bank/policy',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const body = z
+        .object({
+          minApprovedBankTarget: z.number().int().min(90).max(10000),
+          requireMinApprovedBankForGeneration: z.boolean(),
+        })
+        .parse(req.body);
+      questionBankService.updateQuestionBankPolicy({
+        ...body,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.json({ updated: true });
+    }
+  );
+
+  app.post('/api/admin/topics/init', requireAuth, requireRole('admin'), requireMfaVerified, requireCsrf, (req, res) => {
+    const topics = questionBankService.ensureDefaultTenTopics(req.auth!.userId, req.auth!.role);
+    res.status(201).json({ topics });
+  });
+
+  app.post('/api/admin/topics', requireAuth, requireRole('admin'), requireMfaVerified, requireCsrf, (req, res) => {
+    const body = z
+      .object({
+        topicNumber: z.number().int().min(1).max(10),
+        code: z.string().min(2).max(20),
+        name: z.string().min(2).max(120),
+      })
+      .parse(req.body);
+    res.status(201).json(
+      questionBankService.createTopic({
+        ...body,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      })
+    );
+  });
+
+  app.get('/api/admin/setters', requireAuth, requireRole('admin'), requireMfaVerified, (_req, res) => {
+    res.json({ setters: questionBankService.listSetters() });
+  });
+
+  app.post(
+    '/api/admin/setters',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    asyncHandler(async (req, res) => {
+      const body = z
+        .object({
+          username: z.string().min(3).max(40),
+          fullName: z.string().min(2).max(120),
+          email: z.string().email().optional(),
+          phone: z.string().min(8).max(20),
+          password: z.string().min(10).max(128),
+          setterCode: z.string().min(3).max(30),
+          subjectSpecialty: z.string().min(2).max(120),
+        })
+        .parse(req.body);
+      const created = await questionBankService.registerSetter({
+        username: body.username,
+        fullName: body.fullName,
+        email: body.email,
+        phoneE164: body.phone,
+        password: body.password,
+        setterCode: body.setterCode,
+        subjectSpecialty: body.subjectSpecialty,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.status(201).json(created);
+    })
+  );
+
+  app.patch(
+    '/api/admin/setters/:setterId/status',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const setterId = z.string().uuid().parse(req.params.setterId);
+      const body = z.object({ status: z.enum(['active', 'suspended']) }).parse(req.body);
+      questionBankService.setSetterStatus({
+        setterId,
+        status: body.status,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.json({ updated: true });
+    }
+  );
+
+  app.get('/api/admin/questions', requireAuth, requireRole('admin'), requireMfaVerified, (req, res) => {
+    const status = req.query.status as 'submitted' | 'approved' | 'rejected' | 'archived' | undefined;
+    const topicId = typeof req.query.topicId === 'string' ? z.string().uuid().parse(req.query.topicId) : undefined;
+    const limit = req.query.limit ? Number(req.query.limit) : 100;
+    const offset = req.query.offset ? Number(req.query.offset) : 0;
+    res.json({ questions: questionBankService.listQuestionsForAdmin({ status, topicId, limit, offset }) });
+  });
+
+  app.post(
+    '/api/admin/questions/:questionId/review',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const questionId = z.string().uuid().parse(req.params.questionId);
+      const body = z
+        .object({
+          decision: z.enum(['approved', 'rejected', 'archived']),
+          notes: z.string().max(500).optional(),
+        })
+        .parse(req.body);
+      questionBankService.reviewQuestion({
+        questionId,
+        decision: body.decision,
+        notes: body.notes,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.json({ reviewed: true, decision: body.decision });
+    }
+  );
+
+  app.post(
+    '/api/admin/questions/review-batch',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const body = z
+        .object({
+          questionIds: z.array(z.string().uuid()).min(1).max(500),
+          decision: z.enum(['approved', 'rejected', 'archived']),
+          notes: z.string().max(500).optional(),
+        })
+        .parse(req.body);
+      res.json(
+        questionBankService.reviewQuestionsBatch({
+          ...body,
+          actorUserId: req.auth!.userId,
+          actorRole: req.auth!.role,
+        })
+      );
+    }
+  );
+
+  app.post(
+    '/api/admin/papers/generate',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const body = z
+        .object({
+          examId: z.string().uuid(),
+          enforceMinApprovedBankTarget: z.boolean().optional(),
+        })
+        .parse(req.body);
+      const result = questionBankService.generateExamPaper({
+        examId: body.examId,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        enforceMinApprovedBankTarget: body.enforceMinApprovedBankTarget,
+      });
+      res.status(201).json(result);
+    }
+  );
+
+  app.get('/api/admin/papers/generated/:examId', requireAuth, requireRole('admin'), requireMfaVerified, (req, res) => {
+    const examId = z.string().uuid().parse(req.params.examId);
+    res.json({ report: questionBankService.getGeneratedPaperReport(examId) });
+  });
+
+  app.get('/api/admin/offline-releases', requireAuth, requireRole('admin'), requireMfaVerified, (_req, res) => {
+    res.json({
+      authorizations: offlineReleaseService.listOfflineAuthorizations(100),
+      syncedEvents: offlineReleaseService.listSyncedAuditEvents(100),
+    });
+  });
+
+  app.post(
+    '/api/admin/offline-releases/issue',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const body = z
+        .object({
+          examId: z.string().uuid(),
+          centreId: z.string().uuid(),
+          ttlSeconds: z.number().int().min(60).max(86400).optional(),
+        })
+        .parse(req.body);
+      const issued = offlineReleaseService.issueOfflineReleaseAuthorization({
+        examId: body.examId,
+        centreId: body.centreId,
+        ttlSeconds: body.ttlSeconds,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.status(201).json(issued);
+    }
+  );
+
+  app.post(
+    '/api/admin/offline-releases/:id/revoke',
+    requireAuth,
+    requireRole('admin'),
+    requireMfaVerified,
+    requireCsrf,
+    (req, res) => {
+      const offlineReleaseAuthId = z.string().uuid().parse(req.params.id);
+      const body = z.object({ reason: z.string().min(3).max(200) }).parse(req.body);
+      offlineReleaseService.revokeOfflineReleaseAuthorization({
+        offlineReleaseAuthId,
+        reason: body.reason,
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+      });
+      res.json({ revoked: true });
+    }
+  );
+
+  // Offline Centre Gateway Endpoints (Authenticated by unique Centre Credential, never shared)
+  app.post('/api/offline/credentials/verify', (req, res) => {
+    const body = z
+      .object({
+        centreId: z.string().uuid(),
+        centreSecret: z.string().min(10).max(200),
+      })
+      .parse(req.body);
+    res.json(
+      centreManagementService.verifyCentreCredentialOnline({
+        centreId: body.centreId,
+        rawSecret: body.centreSecret,
+      })
+    );
+  });
+
+  app.post('/api/offline/release/verify', (req, res) => {
+    const body = z
+      .object({
+        centreId: z.string().uuid(),
+        examId: z.string().uuid(),
+        centreSecret: z.string().min(10).max(200),
+        payloadB64u: z.string().min(20).max(200),
+      })
+      .parse(req.body);
+    res.json(
+      offlineReleaseService.verifyAndConsumeOfflineReleaseOnServer({
+        centreId: body.centreId,
+        examId: body.examId,
+        centreRawSecret: body.centreSecret,
+        payloadB64u: body.payloadB64u,
+      })
+    );
+  });
+
+  app.post('/api/offline/audit/sync', (req, res) => {
+    const body = z
+      .object({
+        centreId: z.string().uuid(),
+        centreSecret: z.string().min(10).max(200),
+        events: z
+          .array(
+            z.object({
+              eventId: z.string().min(4).max(100),
+              centreId: z.string().uuid(),
+              examId: z.string().uuid(),
+              releaseRequestId: z.string().uuid(),
+              nonceHex: z.string().regex(/^[0-9a-f]{24}$/i),
+              eventType: z.string().min(2).max(100),
+              eventTimestamp: z.string().datetime(),
+              credentialId: z.string().uuid(),
+              paperVersionId: z.string().uuid(),
+              plaintextSha256: z.string().regex(/^[0-9a-f]{64}$/i),
+              signatureB64u: z.string().min(20).max(200),
+            })
+          )
+          .min(1)
+          .max(200),
+      })
+      .parse(req.body);
+    res.json(
+      offlineReleaseService.syncOfflineAuditEvents({
+        centreId: body.centreId,
+        centreRawSecret: body.centreSecret,
+        events: body.events,
+      })
+    );
+  });
 
   // Explicit default-deny guards: Administrators & Conductors NEVER get paper read endpoints or storage access
   app.use(

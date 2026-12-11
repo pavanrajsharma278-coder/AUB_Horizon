@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { Building2, GraduationCap, KeyRound, Settings2, ShieldCheck } from 'lucide-react';
+import { Building2, FileText, GraduationCap, KeyRound, Settings2, ShieldCheck } from 'lucide-react';
 import { StudentPortal } from './portals/StudentPortal.tsx';
 import { ConductorPortal } from './portals/ConductorPortal.tsx';
 import { TrusteePortal } from './portals/TrusteePortal.tsx';
 import { AdminPortal } from './portals/AdminPortal.tsx';
+import { SetterPortal } from './portals/SetterPortal.tsx';
 
-type PortalKey = 'home' | 'student' | 'conductor' | 'trustee' | 'admin';
+type PortalKey = 'home' | 'student' | 'conductor' | 'trustee' | 'admin' | 'setter';
 
 export function App() {
   const [portal, setPortal] = useState<PortalKey>('home');
@@ -14,6 +15,7 @@ export function App() {
   if (portal === 'conductor') return <ConductorPortal onBack={() => setPortal('home')} />;
   if (portal === 'trustee') return <TrusteePortal onBack={() => setPortal('home')} />;
   if (portal === 'admin') return <AdminPortal onBack={() => setPortal('home')} />;
+  if (portal === 'setter') return <SetterPortal onBack={() => setPortal('home')} />;
 
   const portals = [
     {
@@ -36,6 +38,13 @@ export function App() {
       description: '3-of-5 threshold release authorization with SHA-256 integrity verification and immutable voting.',
       icon: KeyRound,
       badge: 'TOTP MFA + 3-of-5 Quorum',
+    },
+    {
+      key: 'setter' as const,
+      title: 'Question Setter Portal',
+      description: 'Independent question-bank submissions (max 75/setter across 10 topics, cannot self-approve).',
+      icon: FileText,
+      badge: '45 Independent Setters',
     },
     {
       key: 'admin' as const,

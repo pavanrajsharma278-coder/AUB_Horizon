@@ -472,4 +472,65 @@ describe('Phase 15: Real-Time Leak Detection & Emergency Lockdown', () => {
       .expect(200);
     expect(services.trusteeService.verifyAuthorizedReleaseForExam(fixtures.examId).authorized).toBe(true);
   });
+
+  it('11. Paper detection traces forensic watermark codes & SHA-256 fingerprints without exposing plaintext and can trigger lockdown', async () => {
+    await authorizePaperWith3Trustees(app, fixtures);
+
+    const student = await loginStudentWithOtp(
+      app,
+      fixtures.students.s101.regNo,
+      fixtures.students.s101.password
+    );
+    const tokenRes = await student.agent
+      .post(`/api/student/exams/${fixtures.examId}/access-token`)
+      .set('X-CSRF-Token', student.csrfToken)
+      .send({})
+      .expect(200);
+
+    const paperRes = await student.agent
+      .post(`/api/student/exams/${fixtures.examId}/paper`)
+      .set('X-CSRF-Token', student.csrfToken)
+      .send({ accessToken: tokenRes.body.accessToken })
+      .expect(200);
+
+    const leakedForensicCode = paperRes.body.paper.questions[0].forensicCode as string;
+
+    // Non-admin (student) cannot call paper detection endpoint
+    await student.agent
+      .post('/api/admin/security/detect-paper')
+      .set('X-CSRF-Token', student.csrfToken)
+      .send({ query: leakedForensicCode })
+      .expect(403);
+
+    const admin = await loginPrivileged(
+      app,
+      'admin',
+      fixtures.admin.username,
+      fixtures.admin.password,
+      fixtures.admin.totpSecret
+    );
+
+    // 1. Forensic watermark attribution (returns student + centre metadata ONLY, zero paper text)
+    const wmDetect = await admin.agent
+      .post('/api/admin/security/detect-paper')
+      .set('X-CSRF-Token', admin.csrfToken)
+      .send({ query: leakedForensicCode })
+      .expect(200);
+    expect(wmDetect.body.matched).toBe(true);
+    expect(wmDetect.body.matchType).toBe('forensic_watermark');
+    expect(wmDetect.body.attribution.registrationNumber).toBe(fixtures.students.s101.regNo);
+    expect(wmDetect.body.attribution.centreCode).toBe('101');
+    expect(JSON.stringify(wmDetect.body)).not.toContain('AES-256-GCM requires a unique');
+
+    // 2. SHA-256 fingerprint match + automatic lockdown on confirmed compromise
+    const hashDetect = await admin.agent
+      .post('/api/admin/security/detect-paper')
+      .set('X-CSRF-Token', admin.csrfToken)
+      .send({ query: fixtures.paperSha256, triggerLockdownOnMatch: true })
+      .expect(200);
+    expect(hashDetect.body.matched).toBe(true);
+    expect(hashDetect.body.matchType).toBe('plaintext_sha256');
+    expect(hashDetect.body.lockdownTriggered).toBe(true);
+    expect(services.lockdownService.getPaperLockState(fixtures.examId)?.lifecycleState).toBe('LOCKDOWN');
+  });
 });

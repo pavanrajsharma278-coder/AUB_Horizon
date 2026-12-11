@@ -291,3 +291,207 @@ export function verifyTotpCode(base32Secret: string, code: string): boolean {
   const delta = totp.validate({ token: code, window: 1 });
   return delta !== null;
 }
+
+// ============================================================================
+// COMPACT <= 200-BYTE Ed25519 OFFLINE RELEASE PAYLOAD & CENTRE CREDENTIAL CERT
+// ============================================================================
+
+export const OFFLINE_RELEASE_MAGIC = 0xae;
+export const OFFLINE_RELEASE_VERSION = 0x01;
+export const OFFLINE_RELEASE_BODY_BYTES = 73;
+export const OFFLINE_RELEASE_SIG_BYTES = 64;
+export const OFFLINE_RELEASE_RAW_BYTES = OFFLINE_RELEASE_BODY_BYTES + OFFLINE_RELEASE_SIG_BYTES; // 137 bytes
+export const OFFLINE_RELEASE_MAX_BYTES = 200;
+
+export interface OfflineReleaseClaims {
+  examId: string;
+  centreId: string;
+  releaseRequestId: string;
+  paperVersionNumber: number;
+  issuedAt: number; // unix seconds uint32
+  expiresAt: number; // unix seconds uint32
+  nonceHex: string; // 24 hex chars (12 bytes)
+}
+
+export interface SignedOfflineReleasePayload {
+  payloadB64u: string;
+  rawBytesLength: number;
+  serializedBytesLength: number;
+  claims: OfflineReleaseClaims;
+}
+
+export interface OfflineCentreCredentialCert {
+  credId: string;
+  centreId: string;
+  connectivityMode: 'ONLINE' | 'OFFLINE_CAPABLE';
+  secretSha256: string;
+  issuedAt: number;
+  expiresAt: number;
+}
+
+function uuidToBytes16(uuid: string): Buffer {
+  const cleaned = uuid.replace(/-/g, '').toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(cleaned)) {
+    throw new Error(`Invalid UUID for compact offline encoding: ${uuid}`);
+  }
+  return Buffer.from(cleaned, 'hex');
+}
+
+function bytes16ToUuid(buf: Buffer): string {
+  if (buf.length !== 16) {
+    throw new Error('UUID buffer must be 16 bytes.');
+  }
+  const h = buf.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
+/**
+ * Serializes and signs an offline release authorization into a compact binary
+ * Ed25519 structure (137 raw bytes, 183 base64url bytes — strictly <= 200 bytes)
+ * without truncating the 64-byte Ed25519 signature.
+ */
+export function encodeAndSignOfflineRelease(
+  claims: OfflineReleaseClaims,
+  privateKeyB64: string
+): SignedOfflineReleasePayload {
+  if (!/^[0-9a-f]{24}$/i.test(claims.nonceHex)) {
+    throw new Error('Offline release nonce must be 12 bytes (24 hex chars).');
+  }
+  if (!Number.isInteger(claims.paperVersionNumber) || claims.paperVersionNumber < 1 || claims.paperVersionNumber > 65535) {
+    throw new Error('Paper version number out of uint16 range.');
+  }
+  if (claims.expiresAt <= claims.issuedAt) {
+    throw new Error('Offline release expiresAt must be after issuedAt.');
+  }
+
+  const body = Buffer.allocUnsafe(OFFLINE_RELEASE_BODY_BYTES);
+  body.writeUInt8(OFFLINE_RELEASE_MAGIC, 0);
+  body.writeUInt8(OFFLINE_RELEASE_VERSION, 1);
+  body.writeUInt8(0x01, 2); // flags: offline release enabled
+  uuidToBytes16(claims.examId).copy(body, 3);
+  uuidToBytes16(claims.centreId).copy(body, 19);
+  uuidToBytes16(claims.releaseRequestId).copy(body, 35);
+  body.writeUInt32BE(claims.issuedAt >>> 0, 51);
+  body.writeUInt32BE(claims.expiresAt >>> 0, 55);
+  Buffer.from(claims.nonceHex, 'hex').copy(body, 59);
+  body.writeUInt16BE(claims.paperVersionNumber, 71);
+
+  const key = crypto.createPrivateKey({
+    key: Buffer.from(privateKeyB64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const sig = crypto.sign(null, body, key);
+  if (sig.length !== OFFLINE_RELEASE_SIG_BYTES) {
+    throw new Error(`Unexpected Ed25519 signature length: ${sig.length}`);
+  }
+
+  const full = Buffer.concat([body, sig]);
+  const payloadB64u = full.toString('base64url');
+  const rawBytesLength = full.length;
+  const serializedBytesLength = Buffer.byteLength(payloadB64u, 'utf8');
+
+  if (rawBytesLength > OFFLINE_RELEASE_MAX_BYTES || serializedBytesLength > OFFLINE_RELEASE_MAX_BYTES) {
+    throw new Error(`Offline release payload exceeds ${OFFLINE_RELEASE_MAX_BYTES}-byte limit.`);
+  }
+
+  return {
+    payloadB64u,
+    rawBytesLength,
+    serializedBytesLength,
+    claims,
+  };
+}
+
+export function verifyOfflineReleasePayload(
+  payloadB64u: string,
+  publicKeyB64: string,
+  nowEpochSec = Math.floor(Date.now() / 1000)
+): OfflineReleaseClaims {
+  const serializedBytes = Buffer.byteLength(payloadB64u, 'utf8');
+  if (serializedBytes > OFFLINE_RELEASE_MAX_BYTES) {
+    throw new Error(`Offline release payload exceeds ${OFFLINE_RELEASE_MAX_BYTES} bytes.`);
+  }
+  const full = Buffer.from(payloadB64u, 'base64url');
+  if (full.length !== OFFLINE_RELEASE_RAW_BYTES) {
+    throw new Error(`Invalid offline release binary size: ${full.length} bytes.`);
+  }
+  const body = full.subarray(0, OFFLINE_RELEASE_BODY_BYTES);
+  const sig = full.subarray(OFFLINE_RELEASE_BODY_BYTES);
+
+  if (body.readUInt8(0) !== OFFLINE_RELEASE_MAGIC || body.readUInt8(1) !== OFFLINE_RELEASE_VERSION) {
+    throw new Error('Invalid offline release header or version.');
+  }
+
+  const key = crypto.createPublicKey({
+    key: Buffer.from(publicKeyB64, 'base64'),
+    format: 'der',
+    type: 'spki',
+  });
+  const sigValid = crypto.verify(null, body, key, sig);
+  if (!sigValid) {
+    throw new Error('Invalid Ed25519 signature on offline release payload.');
+  }
+
+  const issuedAt = body.readUInt32BE(51);
+  const expiresAt = body.readUInt32BE(55);
+  if (expiresAt <= nowEpochSec) {
+    throw new Error('Offline release authorization expired.');
+  }
+
+  return {
+    examId: bytes16ToUuid(body.subarray(3, 19)),
+    centreId: bytes16ToUuid(body.subarray(19, 35)),
+    releaseRequestId: bytes16ToUuid(body.subarray(35, 51)),
+    issuedAt,
+    expiresAt,
+    nonceHex: body.subarray(59, 71).toString('hex'),
+    paperVersionNumber: body.readUInt16BE(71),
+  };
+}
+
+export function issueSignedCentreCredential(
+  cert: OfflineCentreCredentialCert,
+  privateKeyB64: string
+): string {
+  const certB64 = Buffer.from(canonicalize(cert), 'utf8').toString('base64url');
+  const sigB64 = signEd25519Payload(cert, privateKeyB64);
+  return `${certB64}.${sigB64}`;
+}
+
+export function verifySignedCentreCredentialOffline(
+  signedCertToken: string,
+  rawSecret: string,
+  expectedCentreId: string,
+  publicKeyB64: string,
+  nowEpochSec = Math.floor(Date.now() / 1000)
+): OfflineCentreCredentialCert {
+  const parts = signedCertToken.split('.');
+  if (parts.length !== 2) {
+    throw new Error('Malformed centre offline credential certificate.');
+  }
+  const [certB64, sigB64] = parts as [string, string];
+  const cert = JSON.parse(Buffer.from(certB64, 'base64url').toString('utf8')) as OfflineCentreCredentialCert;
+
+  if (!verifyEd25519Payload(cert, sigB64, publicKeyB64)) {
+    throw new Error('Invalid Ed25519 signature on centre offline credential.');
+  }
+  if (cert.centreId !== expectedCentreId) {
+    throw new Error('Centre credential does not belong to this centre.');
+  }
+  if (cert.connectivityMode !== 'OFFLINE_CAPABLE') {
+    throw new Error('Centre credential is not authorized for offline operation.');
+  }
+  if (cert.expiresAt <= nowEpochSec) {
+    throw new Error('Centre credential has expired.');
+  }
+
+  const candidateHash = sha256Hex(rawSecret);
+  const a = Buffer.from(candidateHash, 'hex');
+  const b = Buffer.from(cert.secretSha256, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    throw new Error('Centre credential secret mismatch.');
+  }
+
+  return cert;
+}

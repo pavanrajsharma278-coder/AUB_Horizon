@@ -5,12 +5,15 @@ CREATE TABLE IF NOT EXISTS centres (
   code TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   location TEXT NOT NULL,
+  connectivity_mode TEXT NOT NULL DEFAULT 'ONLINE' CHECK (connectivity_mode IN ('ONLINE', 'OFFLINE_CAPABLE')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  assigned_exam_id TEXT,
   created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
-  role TEXT NOT NULL CHECK (role IN ('student', 'conductor', 'trustee', 'admin')),
+  role TEXT NOT NULL CHECK (role IN ('student', 'conductor', 'trustee', 'admin', 'setter')),
   username TEXT NOT NULL UNIQUE,
   full_name TEXT NOT NULL,
   email TEXT,
@@ -363,3 +366,126 @@ CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp);
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action, result);
 CREATE INDEX IF NOT EXISTS idx_incidents_exam_severity ON security_incidents(exam_id, severity, created_at);
 CREATE INDEX IF NOT EXISTS idx_notifications_incident ON security_notifications(incident_id, channel);
+
+-- ============================================================================
+-- SCALABLE CENTRES, CREDENTIALS, QUESTION BANK, SETTERS & OFFLINE RELEASE
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS centre_credentials (
+  id TEXT PRIMARY KEY,
+  centre_id TEXT NOT NULL REFERENCES centres(id) ON DELETE CASCADE,
+  secret_hash TEXT NOT NULL,
+  secret_prefix TEXT NOT NULL,
+  connectivity_mode TEXT NOT NULL CHECK (connectivity_mode IN ('ONLINE', 'OFFLINE_CAPABLE')),
+  offline_cert_b64 TEXT,
+  issued_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  issued_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT,
+  revocation_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS topics (
+  id TEXT PRIMARY KEY,
+  topic_number INTEGER NOT NULL UNIQUE CHECK (topic_number BETWEEN 1 AND 10),
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS question_setters (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  setter_code TEXT NOT NULL UNIQUE,
+  subject_specialty TEXT NOT NULL,
+  max_submissions INTEGER NOT NULL DEFAULT 75 CHECK (max_submissions = 75),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS question_bank (
+  id TEXT PRIMARY KEY,
+  question_code TEXT NOT NULL UNIQUE,
+  topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE RESTRICT,
+  setter_id TEXT NOT NULL REFERENCES question_setters(id) ON DELETE RESTRICT,
+  question_text TEXT NOT NULL,
+  option_a TEXT NOT NULL,
+  option_b TEXT NOT NULL,
+  option_c TEXT NOT NULL,
+  option_d TEXT NOT NULL,
+  correct_answer_enc TEXT NOT NULL,
+  marks INTEGER NOT NULL DEFAULT 1 CHECK (marks = 1),
+  difficulty TEXT NOT NULL CHECK (difficulty IN ('easy', 'medium', 'hard')),
+  approval_status TEXT NOT NULL DEFAULT 'submitted' CHECK (
+    approval_status IN ('submitted', 'approved', 'rejected', 'archived')
+  ),
+  reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at TEXT,
+  review_notes TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS generated_papers (
+  id TEXT PRIMARY KEY,
+  exam_id TEXT NOT NULL REFERENCES examinations(id) ON DELETE CASCADE,
+  paper_version_id TEXT NOT NULL REFERENCES paper_versions(id) ON DELETE RESTRICT,
+  total_questions INTEGER NOT NULL CHECK (total_questions = 90),
+  total_marks INTEGER NOT NULL CHECK (total_marks = 90),
+  distinct_setters INTEGER NOT NULL CHECK (distinct_setters >= 15),
+  validation_report_json TEXT NOT NULL,
+  generated_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS generated_paper_questions (
+  id TEXT PRIMARY KEY,
+  generated_paper_id TEXT NOT NULL REFERENCES generated_papers(id) ON DELETE CASCADE,
+  question_id TEXT NOT NULL REFERENCES question_bank(id) ON DELETE RESTRICT,
+  topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE RESTRICT,
+  setter_id TEXT NOT NULL REFERENCES question_setters(id) ON DELETE RESTRICT,
+  marks INTEGER NOT NULL DEFAULT 1 CHECK (marks = 1),
+  position_index INTEGER NOT NULL CHECK (position_index BETWEEN 1 AND 90),
+  UNIQUE(generated_paper_id, question_id),
+  UNIQUE(generated_paper_id, position_index)
+);
+
+CREATE TABLE IF NOT EXISTS offline_release_authorizations (
+  id TEXT PRIMARY KEY,
+  exam_id TEXT NOT NULL REFERENCES examinations(id) ON DELETE RESTRICT,
+  centre_id TEXT NOT NULL REFERENCES centres(id) ON DELETE RESTRICT,
+  release_request_id TEXT NOT NULL REFERENCES release_requests(id) ON DELETE RESTRICT,
+  paper_version_id TEXT NOT NULL REFERENCES paper_versions(id) ON DELETE RESTRICT,
+  paper_version_number INTEGER NOT NULL,
+  nonce_hex TEXT NOT NULL UNIQUE,
+  payload_b64u TEXT NOT NULL,
+  payload_bytes INTEGER NOT NULL CHECK (payload_bytes <= 200),
+  issued_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT,
+  used_at TEXT,
+  issued_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS offline_audit_sync (
+  id TEXT PRIMARY KEY,
+  event_id TEXT NOT NULL UNIQUE,
+  centre_id TEXT NOT NULL REFERENCES centres(id) ON DELETE RESTRICT,
+  exam_id TEXT NOT NULL REFERENCES examinations(id) ON DELETE RESTRICT,
+  release_auth_id TEXT REFERENCES offline_release_authorizations(id) ON DELETE RESTRICT,
+  nonce_hex TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  event_timestamp TEXT NOT NULL,
+  event_payload_json TEXT NOT NULL,
+  signature_b64u TEXT NOT NULL,
+  sync_status TEXT NOT NULL CHECK (sync_status IN ('accepted', 'duplicate', 'conflict')),
+  conflict_reason TEXT,
+  synced_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_centres_mode_status ON centres(connectivity_mode, status);
+CREATE INDEX IF NOT EXISTS idx_centre_creds_centre ON centre_credentials(centre_id, revoked_at);
+CREATE INDEX IF NOT EXISTS idx_qbank_topic_status ON question_bank(topic_id, approval_status);
+CREATE INDEX IF NOT EXISTS idx_qbank_setter ON question_bank(setter_id, approval_status);
+CREATE INDEX IF NOT EXISTS idx_offline_auth_centre_exam ON offline_release_authorizations(centre_id, exam_id, revoked_at);
+CREATE INDEX IF NOT EXISTS idx_offline_sync_centre ON offline_audit_sync(centre_id, sync_status);

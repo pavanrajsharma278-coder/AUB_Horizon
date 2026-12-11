@@ -16,7 +16,7 @@ import type { AuditService } from '../audit/auditService.js';
 import type { OtpService } from '../otp/otpService.js';
 import { normalizePhoneE164 } from '../otp/smsProvider.js';
 
-export type UserRole = 'student' | 'conductor' | 'trustee' | 'admin';
+export type UserRole = 'student' | 'conductor' | 'trustee' | 'admin' | 'setter';
 
 export interface UserRow {
   id: string;
@@ -391,6 +391,50 @@ export class AuthService {
     });
 
     return { user, session };
+  }
+
+  async loginSetter(params: {
+    identifier: string;
+    password: string;
+    ipAddress: string;
+    userAgent: string;
+  }) {
+    const user = await this.verifyCredentials(params.identifier, params.password, 'setter', params.ipAddress);
+    const setter = this.db
+      .prepare('SELECT id, setter_code, subject_specialty, max_submissions, status FROM question_setters WHERE user_id = ?')
+      .get(user.id) as
+      | { id: string; setter_code: string; subject_specialty: string; max_submissions: number; status: string }
+      | undefined;
+
+    if (!setter || setter.status !== 'active') {
+      this.audit.record({
+        actorUserId: user.id,
+        actorRole: 'setter',
+        action: 'setter.login',
+        result: 'denied',
+        metadata: { reason: 'setter_suspended_or_missing', ip: params.ipAddress },
+      });
+      throw Object.assign(new Error('Setter account is not active.'), { statusCode: 403 });
+    }
+
+    const session = this.createSession({
+      user,
+      otpVerified: false,
+      mfaVerified: false,
+      ipAddress: params.ipAddress,
+      userAgent: params.userAgent,
+      revokeExistingForUser: false,
+    });
+
+    this.audit.record({
+      actorUserId: user.id,
+      actorRole: 'setter',
+      action: 'setter.login.completed',
+      result: 'success',
+      metadata: { sessionId: session.sessionId, setterId: setter.id, ip: params.ipAddress },
+    });
+
+    return { user, setter, session };
   }
 
   async loginPrivilegedRole(params: {

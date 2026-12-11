@@ -6,12 +6,15 @@ CREATE TABLE IF NOT EXISTS centres (
   code TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   location TEXT NOT NULL,
+  connectivity_mode TEXT NOT NULL DEFAULT 'ONLINE' CHECK (connectivity_mode IN ('ONLINE', 'OFFLINE_CAPABLE')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  assigned_exam_id UUID,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS users (
   id UUID PRIMARY KEY,
-  role TEXT NOT NULL CHECK (role IN ('student', 'conductor', 'trustee', 'admin')),
+  role TEXT NOT NULL CHECK (role IN ('student', 'conductor', 'trustee', 'admin', 'setter')),
   username TEXT NOT NULL UNIQUE,
   full_name TEXT NOT NULL,
   email TEXT,
@@ -290,4 +293,116 @@ CREATE TABLE IF NOT EXISTS security_notifications (
   delivery_status TEXT NOT NULL CHECK (delivery_status IN ('delivered', 'queued', 'mock_dev', 'unconfigured', 'failed')),
   acknowledged_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS centre_credentials (
+  id UUID PRIMARY KEY,
+  centre_id UUID NOT NULL REFERENCES centres(id) ON DELETE CASCADE,
+  secret_hash TEXT NOT NULL,
+  secret_prefix TEXT NOT NULL,
+  connectivity_mode TEXT NOT NULL CHECK (connectivity_mode IN ('ONLINE', 'OFFLINE_CAPABLE')),
+  offline_cert_b64 TEXT,
+  issued_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  revocation_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS topics (
+  id UUID PRIMARY KEY,
+  topic_number INTEGER NOT NULL UNIQUE CHECK (topic_number BETWEEN 1 AND 10),
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS question_setters (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  setter_code TEXT NOT NULL UNIQUE,
+  subject_specialty TEXT NOT NULL,
+  max_submissions INTEGER NOT NULL DEFAULT 75 CHECK (max_submissions = 75),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS question_bank (
+  id UUID PRIMARY KEY,
+  question_code TEXT NOT NULL UNIQUE,
+  topic_id UUID NOT NULL REFERENCES topics(id) ON DELETE RESTRICT,
+  setter_id UUID NOT NULL REFERENCES question_setters(id) ON DELETE RESTRICT,
+  question_text TEXT NOT NULL,
+  option_a TEXT NOT NULL,
+  option_b TEXT NOT NULL,
+  option_c TEXT NOT NULL,
+  option_d TEXT NOT NULL,
+  correct_answer_enc TEXT NOT NULL,
+  marks INTEGER NOT NULL DEFAULT 1 CHECK (marks = 1),
+  difficulty TEXT NOT NULL CHECK (difficulty IN ('easy', 'medium', 'hard')),
+  approval_status TEXT NOT NULL DEFAULT 'submitted' CHECK (
+    approval_status IN ('submitted', 'approved', 'rejected', 'archived')
+  ),
+  reviewed_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at TIMESTAMPTZ,
+  review_notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS generated_papers (
+  id UUID PRIMARY KEY,
+  exam_id UUID NOT NULL REFERENCES examinations(id) ON DELETE CASCADE,
+  paper_version_id UUID NOT NULL REFERENCES paper_versions(id) ON DELETE RESTRICT,
+  total_questions INTEGER NOT NULL CHECK (total_questions = 90),
+  total_marks INTEGER NOT NULL CHECK (total_marks = 90),
+  distinct_setters INTEGER NOT NULL CHECK (distinct_setters >= 15),
+  validation_report_json JSONB NOT NULL,
+  generated_by UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS generated_paper_questions (
+  id UUID PRIMARY KEY,
+  generated_paper_id UUID NOT NULL REFERENCES generated_papers(id) ON DELETE CASCADE,
+  question_id UUID NOT NULL REFERENCES question_bank(id) ON DELETE RESTRICT,
+  topic_id UUID NOT NULL REFERENCES topics(id) ON DELETE RESTRICT,
+  setter_id UUID NOT NULL REFERENCES question_setters(id) ON DELETE RESTRICT,
+  marks INTEGER NOT NULL DEFAULT 1 CHECK (marks = 1),
+  position_index INTEGER NOT NULL CHECK (position_index BETWEEN 1 AND 90),
+  UNIQUE(generated_paper_id, question_id),
+  UNIQUE(generated_paper_id, position_index)
+);
+
+CREATE TABLE IF NOT EXISTS offline_release_authorizations (
+  id UUID PRIMARY KEY,
+  exam_id UUID NOT NULL REFERENCES examinations(id) ON DELETE RESTRICT,
+  centre_id UUID NOT NULL REFERENCES centres(id) ON DELETE RESTRICT,
+  release_request_id UUID NOT NULL REFERENCES release_requests(id) ON DELETE RESTRICT,
+  paper_version_id UUID NOT NULL REFERENCES paper_versions(id) ON DELETE RESTRICT,
+  paper_version_number INTEGER NOT NULL,
+  nonce_hex TEXT NOT NULL UNIQUE,
+  payload_b64u TEXT NOT NULL,
+  payload_bytes INTEGER NOT NULL CHECK (payload_bytes <= 200),
+  issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  used_at TIMESTAMPTZ,
+  issued_by UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS offline_audit_sync (
+  id UUID PRIMARY KEY,
+  event_id TEXT NOT NULL UNIQUE,
+  centre_id UUID NOT NULL REFERENCES centres(id) ON DELETE RESTRICT,
+  exam_id UUID NOT NULL REFERENCES examinations(id) ON DELETE RESTRICT,
+  release_auth_id UUID REFERENCES offline_release_authorizations(id) ON DELETE RESTRICT,
+  nonce_hex TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  event_timestamp TIMESTAMPTZ NOT NULL,
+  event_payload_json JSONB NOT NULL,
+  signature_b64u TEXT NOT NULL,
+  sync_status TEXT NOT NULL CHECK (sync_status IN ('accepted', 'duplicate', 'conflict')),
+  conflict_reason TEXT,
+  synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
