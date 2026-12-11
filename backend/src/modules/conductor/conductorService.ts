@@ -112,7 +112,28 @@ export class ConductorService {
       )
       .all(centreId);
 
-    return { centre, exams, students, reports };
+    const securityAlerts = this.db
+      .prepare(
+        `SELECT event_id, timestamp, actor_role, exam_id, action, result, metadata_json
+         FROM audit_logs
+         WHERE centre_id = ? AND result IN ('denied', 'failure')
+         ORDER BY id DESC LIMIT 25`
+      )
+      .all(centreId);
+
+    const typedStudents = students as Array<{ attendance_status: string; submitted: number }>;
+    const readinessSummary = {
+      totalStudents: typedStudents.length,
+      presentCount: typedStudents.filter((s) => s.attendance_status === 'present').length,
+      absentCount: typedStudents.filter((s) => s.attendance_status === 'absent').length,
+      flaggedCount: typedStudents.filter((s) => s.attendance_status === 'flagged').length,
+      pendingCount: typedStudents.filter((s) => s.attendance_status === 'pending').length,
+      submittedCount: typedStudents.filter((s) => s.submitted === 1).length,
+      anyLockdown: exams.some((ex) => ex.lockdownActive),
+      allExamsReleased: exams.length > 0 && exams.every((ex) => ex.releaseStatus === 'authorized'),
+    };
+
+    return { centre, exams, students, reports, securityAlerts, readinessSummary };
   }
 
   markAttendance(params: {

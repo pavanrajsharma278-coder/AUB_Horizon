@@ -33,6 +33,9 @@ export class StudentService {
       throw Object.assign(new Error('Student has no assigned examination centre.'), { statusCode: 403 });
     }
 
+    const now = new Date();
+    this.autoSubmitExpiredDrafts(now);
+
     const profile = this.db
       .prepare(
         `SELECT u.id, u.full_name, u.phone_e164, u.phone_verified, u.centre_id,
@@ -65,10 +68,13 @@ export class StudentService {
         `SELECT sea.exam_id, sea.attendance_status, sea.verified_at,
                 e.exam_code, e.title, e.subject_name, e.scheduled_start, e.scheduled_end,
                 e.duration_minutes, e.status as exam_status, e.rules_json,
-                es.submitted_at
+                es.id as submission_id, es.submitted_at, es.submission_mode, es.receipt_sha256,
+                ed.started_at as draft_started_at, ed.server_deadline_at as draft_deadline_at,
+                ed.last_saved_at as draft_last_saved_at
          FROM student_exam_assignments sea
          JOIN examinations e ON e.id = sea.exam_id
          LEFT JOIN exam_submissions es ON es.student_user_id = sea.student_user_id AND es.exam_id = sea.exam_id
+         LEFT JOIN exam_drafts ed ON ed.student_user_id = sea.student_user_id AND ed.exam_id = sea.exam_id
          WHERE sea.student_user_id = ? AND sea.centre_id = ?
          ORDER BY e.scheduled_start ASC`
       )
@@ -84,10 +90,15 @@ export class StudentService {
       duration_minutes: number;
       exam_status: string;
       rules_json: string;
+      submission_id: string | null;
       submitted_at: string | null;
+      submission_mode: string | null;
+      receipt_sha256: string | null;
+      draft_started_at: string | null;
+      draft_deadline_at: string | null;
+      draft_last_saved_at: string | null;
     }>;
 
-    const now = new Date();
     const exams = assignments.map((a) => {
       const releaseCheck = this.trusteeService.verifyAuthorizedReleaseForExam(a.exam_id, now);
       const startMs = Date.parse(a.scheduled_start);
@@ -109,7 +120,14 @@ export class StudentService {
         examStatus: a.exam_status,
         attendanceStatus: a.attendance_status,
         rules: JSON.parse(a.rules_json),
+        submissionId: a.submission_id,
         submittedAt: a.submitted_at,
+        submissionMode: a.submission_mode,
+        receiptSha256: a.receipt_sha256,
+        hasActiveDraft: Boolean(a.draft_started_at && !a.submitted_at),
+        draftStartedAt: a.draft_started_at,
+        draftDeadlineAt: a.draft_deadline_at,
+        draftLastSavedAt: a.draft_last_saved_at,
         releaseAuthorized: releaseCheck.authorized && !lockdownActive,
         releaseReason: lockdownActive
           ? `EMERGENCY HOLD (${paperMeta?.lifecycle_state})`
@@ -130,6 +148,8 @@ export class StudentService {
       };
     });
 
+    const history = this.getSubmissionHistory(studentUserId);
+
     return {
       student: {
         userId: profile.id,
@@ -145,6 +165,7 @@ export class StudentService {
         },
       },
       exams,
+      history,
     };
   }
 
@@ -548,6 +569,87 @@ export class StudentService {
       watermarkTag: claims.watermarkTag,
     });
 
+    const examMeta = this.db
+      .prepare('SELECT scheduled_end, duration_minutes FROM examinations WHERE id = ?')
+      .get(params.examId) as { scheduled_end: string; duration_minutes: number };
+
+    const sessionState = runInTransaction(this.db, () => {
+      const existingDraft = this.db
+        .prepare(
+          `SELECT started_at, server_deadline_at, answers_json, marked_for_review_json,
+                  current_question_index, last_saved_at
+           FROM exam_drafts
+           WHERE student_user_id = ? AND exam_id = ?`
+        )
+        .get(params.studentUserId, params.examId) as
+        | {
+            started_at: string;
+            server_deadline_at: string;
+            answers_json: string;
+            marked_for_review_json: string;
+            current_question_index: number;
+            last_saved_at: string;
+          }
+        | undefined;
+
+      if (existingDraft) {
+        if (nowIso > existingDraft.server_deadline_at) {
+          return { expired: true as const, draft: existingDraft };
+        }
+        return {
+          expired: false as const,
+          startedAt: existingDraft.started_at,
+          serverDeadlineAt: existingDraft.server_deadline_at,
+          serverNow: nowIso,
+          answers: JSON.parse(existingDraft.answers_json) as Record<string, string>,
+          markedForReview: JSON.parse(existingDraft.marked_for_review_json) as string[],
+          currentQuestionIndex: existingDraft.current_question_index,
+          lastSavedAt: existingDraft.last_saved_at,
+        };
+      }
+
+      const durationDeadline = new Date(now.getTime() + examMeta.duration_minutes * 60_000).toISOString();
+      const serverDeadlineAt = durationDeadline < examMeta.scheduled_end ? durationDeadline : examMeta.scheduled_end;
+
+      this.db
+        .prepare(
+          `INSERT INTO exam_drafts (
+            id, student_user_id, exam_id, centre_id, paper_version_id,
+            started_at, server_deadline_at, answers_json, marked_for_review_json,
+            current_question_index, last_saved_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', '[]', 0, ?)`
+        )
+        .run(
+          crypto.randomUUID(),
+          params.studentUserId,
+          params.examId,
+          params.centreId!,
+          claims.paperVersionId,
+          nowIso,
+          serverDeadlineAt,
+          nowIso
+        );
+
+      return {
+        expired: false as const,
+        startedAt: nowIso,
+        serverDeadlineAt,
+        serverNow: nowIso,
+        answers: {} as Record<string, string>,
+        markedForReview: [] as string[],
+        currentQuestionIndex: 0,
+        lastSavedAt: nowIso,
+      };
+    });
+
+    if (sessionState.expired) {
+      this.autoSubmitExpiredDrafts(now);
+      throw Object.assign(
+        new Error('Examination timer has expired; previously saved answers have been finalized.'),
+        { statusCode: 403 }
+      );
+    }
+
     this.audit.record({
       actorUserId: params.studentUserId,
       actorRole: 'student',
@@ -562,7 +664,10 @@ export class StudentService {
       },
     });
 
-    return paperResponse;
+    return {
+      ...paperResponse,
+      sessionState,
+    };
   }
 
   revokeAccessToken(jti: string, actorUserId: string, actorRole: string) {
@@ -580,6 +685,257 @@ export class StudentService {
     return { revoked: res.changes > 0 };
   }
 
+  saveDraft(params: {
+    studentUserId: string;
+    centreId: string | null;
+    otpVerified: boolean;
+    examId: string;
+    answers: Record<string, string>;
+    markedForReview?: string[];
+    currentQuestionIndex?: number;
+    now?: Date;
+  }) {
+    const now = params.now ?? new Date();
+    const nowIso = now.toISOString();
+    if (!params.otpVerified || !params.centreId) {
+      throw Object.assign(new Error('Verified student session required.'), { statusCode: 403 });
+    }
+
+    const txOutcome = runInTransaction(this.db, () => {
+      const assignment = this.db
+        .prepare(
+          `SELECT sea.id, e.scheduled_start, e.scheduled_end, e.status
+           FROM student_exam_assignments sea
+           JOIN examinations e ON e.id = sea.exam_id
+           WHERE sea.student_user_id = ? AND sea.exam_id = ? AND sea.centre_id = ?`
+        )
+        .get(params.studentUserId, params.examId, params.centreId) as
+        | { id: string; scheduled_start: string; scheduled_end: string; status: string }
+        | undefined;
+
+      if (!assignment) {
+        return { ok: false as const, statusCode: 403, message: 'Forbidden: not assigned to this examination.' };
+      }
+
+      const existingSub = this.db
+        .prepare('SELECT id FROM exam_submissions WHERE student_user_id = ? AND exam_id = ?')
+        .get(params.studentUserId, params.examId);
+      if (existingSub) {
+        return { ok: false as const, statusCode: 409, message: 'Examination already submitted and immutable.' };
+      }
+
+      const releaseCheck = this.trusteeService.verifyAuthorizedReleaseForExam(params.examId, now);
+      if (!releaseCheck.authorized) {
+        return { ok: false as const, statusCode: 423, message: releaseCheck.reason ?? 'Paper access locked.' };
+      }
+
+      const draft = this.db
+        .prepare(
+          `SELECT id, started_at, server_deadline_at, answers_json
+           FROM exam_drafts
+           WHERE student_user_id = ? AND exam_id = ?`
+        )
+        .get(params.studentUserId, params.examId) as
+        | { id: string; started_at: string; server_deadline_at: string; answers_json: string }
+        | undefined;
+
+      if (!draft) {
+        return {
+          ok: false as const,
+          statusCode: 403,
+          message: 'Active examination session not found. Start the examination first.',
+        };
+      }
+
+      const effectiveDeadline =
+        draft.server_deadline_at < assignment.scheduled_end ? draft.server_deadline_at : assignment.scheduled_end;
+
+      if (assignment.status === 'closed' || nowIso > effectiveDeadline) {
+        // Strictly reject new answers after server deadline; finalize ONLY previously saved draft answers
+        const priorSubmission = this.finalizeSingleDraft(
+          params.studentUserId,
+          params.examId,
+          params.centreId!,
+          draft.answers_json,
+          effectiveDeadline
+        );
+        return {
+          ok: false as const,
+          statusCode: 403,
+          expired: true,
+          autoSubmitted: true,
+          submissionId: priorSubmission.submissionId,
+          submittedAt: priorSubmission.submittedAt,
+          message: 'Server-authoritative examination deadline expired; late answers rejected and prior draft finalized.',
+        };
+      }
+
+      const marked = JSON.stringify((params.markedForReview ?? []).slice(0, 200));
+      const idx = Math.max(0, Math.min(500, Math.floor(params.currentQuestionIndex ?? 0)));
+
+      this.db
+        .prepare(
+          `UPDATE exam_drafts
+           SET answers_json = ?, marked_for_review_json = ?, current_question_index = ?, last_saved_at = ?
+           WHERE id = ?`
+        )
+        .run(JSON.stringify(params.answers), marked, idx, nowIso, draft.id);
+
+      return {
+        ok: true as const,
+        saved: true,
+        lastSavedAt: nowIso,
+        startedAt: draft.started_at,
+        serverDeadlineAt: effectiveDeadline,
+        serverNow: nowIso,
+      };
+    });
+
+    if (!txOutcome.ok) {
+      throw Object.assign(new Error(txOutcome.message), {
+        statusCode: txOutcome.statusCode,
+        expired: 'expired' in txOutcome ? txOutcome.expired : undefined,
+        submissionId: 'submissionId' in txOutcome ? txOutcome.submissionId : undefined,
+      });
+    }
+
+    return txOutcome;
+  }
+
+  private finalizeSingleDraft(
+    studentUserId: string,
+    examId: string,
+    centreId: string,
+    answersJson: string,
+    submittedAtIso: string
+  ) {
+    const existing = this.db
+      .prepare('SELECT id, submitted_at FROM exam_submissions WHERE student_user_id = ? AND exam_id = ?')
+      .get(studentUserId, examId) as { id: string; submitted_at: string } | undefined;
+    if (existing) {
+      return { submissionId: existing.id, submittedAt: existing.submitted_at };
+    }
+
+    const submissionId = crypto.randomUUID();
+    const receiptSha256 = sha256Hex(
+      JSON.stringify({ submissionId, studentUserId, examId, centreId, answersJson, submittedAt: submittedAtIso, mode: 'auto_expired' })
+    );
+
+    this.db
+      .prepare(
+        `INSERT INTO exam_submissions (
+          id, student_user_id, exam_id, centre_id, answers_json, submission_mode, receipt_sha256, submitted_at
+        ) VALUES (?, ?, ?, ?, ?, 'auto_expired', ?, ?)`
+      )
+      .run(submissionId, studentUserId, examId, centreId, answersJson, receiptSha256, submittedAtIso);
+
+    this.db
+      .prepare('DELETE FROM exam_drafts WHERE student_user_id = ? AND exam_id = ?')
+      .run(studentUserId, examId);
+
+    this.db
+      .prepare(
+        `UPDATE exam_access_tokens SET revoked_at = ?
+         WHERE student_user_id = ? AND exam_id = ? AND revoked_at IS NULL`
+      )
+      .run(submittedAtIso, studentUserId, examId);
+
+    this.audit.record({
+      actorUserId: studentUserId,
+      actorRole: 'student',
+      examId,
+      centreId,
+      action: 'exam.auto_submitted',
+      result: 'success',
+      metadata: { submissionId, receiptSha256 },
+    });
+
+    return { submissionId, submittedAt: submittedAtIso };
+  }
+
+  autoSubmitExpiredDrafts(now = new Date()): number {
+    const nowIso = now.toISOString();
+    const expiredDrafts = this.db
+      .prepare(
+        `SELECT ed.student_user_id, ed.exam_id, ed.centre_id, ed.answers_json,
+                CASE WHEN ed.server_deadline_at < e.scheduled_end THEN ed.server_deadline_at ELSE e.scheduled_end END as effective_deadline
+         FROM exam_drafts ed
+         JOIN examinations e ON e.id = ed.exam_id
+         LEFT JOIN exam_submissions es ON es.student_user_id = ed.student_user_id AND es.exam_id = ed.exam_id
+         WHERE es.id IS NULL AND (ed.server_deadline_at <= ? OR e.scheduled_end <= ? OR e.status = 'closed')`
+      )
+      .all(nowIso, nowIso) as Array<{
+      student_user_id: string;
+      exam_id: string;
+      centre_id: string;
+      answers_json: string;
+      effective_deadline: string;
+    }>;
+
+    if (expiredDrafts.length === 0) return 0;
+
+    let count = 0;
+    runInTransaction(this.db, () => {
+      for (const d of expiredDrafts) {
+        const submitStamp = d.effective_deadline <= nowIso ? d.effective_deadline : nowIso;
+        this.finalizeSingleDraft(d.student_user_id, d.exam_id, d.centre_id, d.answers_json, submitStamp);
+        count++;
+      }
+    });
+    return count;
+  }
+
+  getSubmissionHistory(studentUserId: string) {
+    const rows = this.db
+      .prepare(
+        `SELECT es.id as submission_id, es.exam_id, es.centre_id, es.answers_json,
+                es.submission_mode, es.receipt_sha256, es.submitted_at,
+                e.exam_code, e.title, e.subject_name, c.code as centre_code, c.name as centre_name
+         FROM exam_submissions es
+         JOIN examinations e ON e.id = es.exam_id
+         JOIN centres c ON c.id = es.centre_id
+         WHERE es.student_user_id = ?
+         ORDER BY es.submitted_at DESC`
+      )
+      .all(studentUserId) as Array<{
+      submission_id: string;
+      exam_id: string;
+      centre_id: string;
+      answers_json: string;
+      submission_mode: string;
+      receipt_sha256: string;
+      submitted_at: string;
+      exam_code: string;
+      title: string;
+      subject_name: string;
+      centre_code: string;
+      centre_name: string;
+    }>;
+
+    return rows.map((r) => {
+      let answeredCount = 0;
+      try {
+        const parsed = JSON.parse(r.answers_json) as Record<string, string>;
+        answeredCount = Object.values(parsed).filter((v) => typeof v === 'string' && v.trim().length > 0).length;
+      } catch {
+        answeredCount = 0;
+      }
+      return {
+        submissionId: r.submission_id,
+        examId: r.exam_id,
+        examCode: r.exam_code,
+        title: r.title,
+        subjectName: r.subject_name,
+        centreCode: r.centre_code,
+        centreName: r.centre_name,
+        submissionMode: r.submission_mode || 'manual',
+        receiptSha256: r.receipt_sha256,
+        answeredCount,
+        submittedAt: r.submitted_at,
+      };
+    });
+  }
+
   submitExamination(params: {
     studentUserId: string;
     centreId: string | null;
@@ -588,7 +944,8 @@ export class StudentService {
     answers: Record<string, string>;
     now?: Date;
   }) {
-    const nowIso = (params.now ?? new Date()).toISOString();
+    const now = params.now ?? new Date();
+    const nowIso = now.toISOString();
     if (!params.otpVerified || !params.centreId) {
       throw Object.assign(new Error('Verified student session required.'), { statusCode: 403 });
     }
@@ -611,12 +968,21 @@ export class StudentService {
         });
       }
 
-      const releaseCheck = this.trusteeService.verifyAuthorizedReleaseForExam(params.examId, params.now ?? new Date());
+      const releaseCheck = this.trusteeService.verifyAuthorizedReleaseForExam(params.examId, now);
       if (!releaseCheck.authorized) {
         throw Object.assign(new Error('Cannot submit: examination has not been released.'), { statusCode: 403 });
       }
 
-      if (assignment.status === 'closed' || nowIso > assignment.scheduled_end) {
+      const draft = this.db
+        .prepare('SELECT server_deadline_at FROM exam_drafts WHERE student_user_id = ? AND exam_id = ?')
+        .get(params.studentUserId, params.examId) as { server_deadline_at: string } | undefined;
+
+      const effectiveDeadline =
+        draft && draft.server_deadline_at < assignment.scheduled_end
+          ? draft.server_deadline_at
+          : assignment.scheduled_end;
+
+      if (assignment.status === 'closed' || nowIso > effectiveDeadline) {
         throw Object.assign(new Error('Examination submission window has closed.'), { statusCode: 403 });
       }
 
@@ -628,12 +994,30 @@ export class StudentService {
       }
 
       const submissionId = crypto.randomUUID();
+      const answersJson = JSON.stringify(params.answers);
+      const receiptSha256 = sha256Hex(
+        JSON.stringify({
+          submissionId,
+          studentUserId: params.studentUserId,
+          examId: params.examId,
+          centreId: params.centreId,
+          answersJson,
+          submittedAt: nowIso,
+          mode: 'manual',
+        })
+      );
+
       this.db
         .prepare(
-          `INSERT INTO exam_submissions (id, student_user_id, exam_id, centre_id, answers_json, submitted_at)
-           VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO exam_submissions (
+            id, student_user_id, exam_id, centre_id, answers_json, submission_mode, receipt_sha256, submitted_at
+          ) VALUES (?, ?, ?, ?, ?, 'manual', ?, ?)`
         )
-        .run(submissionId, params.studentUserId, params.examId, params.centreId, JSON.stringify(params.answers), nowIso);
+        .run(submissionId, params.studentUserId, params.examId, params.centreId, answersJson, receiptSha256, nowIso);
+
+      this.db
+        .prepare('DELETE FROM exam_drafts WHERE student_user_id = ? AND exam_id = ?')
+        .run(params.studentUserId, params.examId);
 
       // Revoke any active access tokens after submission
       this.db
@@ -643,6 +1027,8 @@ export class StudentService {
         )
         .run(nowIso, params.studentUserId, params.examId);
 
+      const answeredCount = Object.values(params.answers).filter((v) => typeof v === 'string' && v.trim().length > 0).length;
+
       this.audit.record({
         actorUserId: params.studentUserId,
         actorRole: 'student',
@@ -650,10 +1036,16 @@ export class StudentService {
         centreId: params.centreId,
         action: 'exam.submitted',
         result: 'success',
-        metadata: { submissionId },
+        metadata: { submissionId, receiptSha256, answeredCount },
       });
 
-      return { submissionId, submittedAt: nowIso };
+      return {
+        submissionId,
+        submittedAt: nowIso,
+        submissionMode: 'manual' as const,
+        answeredCount,
+        receiptSha256,
+      };
     });
   }
 }

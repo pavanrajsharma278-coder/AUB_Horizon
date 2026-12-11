@@ -275,7 +275,13 @@ export class CentreManagementService {
     });
   }
 
-  listCentres(filters?: { connectivityMode?: ConnectivityMode; status?: CentreStatus; limit?: number; offset?: number }) {
+  listCentres(filters?: {
+    connectivityMode?: ConnectivityMode;
+    status?: CentreStatus;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) {
     const clauses: string[] = [];
     const args: Array<string | number> = [];
     if (filters?.connectivityMode) {
@@ -285,6 +291,11 @@ export class CentreManagementService {
     if (filters?.status) {
       clauses.push('status = ?');
       args.push(filters.status);
+    }
+    if (filters?.search && filters.search.trim()) {
+      const term = `%${filters.search.trim()}%`;
+      clauses.push('(code LIKE ? OR name LIKE ? OR location LIKE ?)');
+      args.push(term, term, term);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.min(Math.max(filters?.limit ?? 100, 1), 500);

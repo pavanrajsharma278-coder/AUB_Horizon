@@ -6,7 +6,7 @@ import { runInTransaction } from '../../db/database.js';
 import type { AuditService } from '../audit/auditService.js';
 import type { ISmsProvider, SmsSendResult } from './smsProvider.js';
 
-export type OtpPurpose = 'login' | 'trustee_vote' | 'admin_action';
+export type OtpPurpose = 'login' | 'trustee_vote' | 'admin_action' | 'password_reset' | 'registration';
 
 export interface OtpPolicy {
   ttlSeconds: number;

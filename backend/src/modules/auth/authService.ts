@@ -673,14 +673,14 @@ export class AuthService {
 
   issuePasswordSetupToken(params: {
     userId: string;
-    role: 'conductor' | 'trustee';
+    role: 'conductor' | 'trustee' | 'setter';
     ttlMinutes?: number;
     issuedBy: string;
-  }): { setupCode: string; expiresAt: string; username: string; role: 'conductor' | 'trustee' } {
+  }): { setupCode: string; expiresAt: string; username: string; role: 'conductor' | 'trustee' | 'setter' } {
     const user = this.db
       .prepare("SELECT id, username, role, status FROM users WHERE id = ? AND role = ? AND status = 'active'")
       .get(params.userId, params.role) as
-      | { id: string; username: string; role: 'conductor' | 'trustee'; status: string }
+      | { id: string; username: string; role: 'conductor' | 'trustee' | 'setter'; status: string }
       | undefined;
 
     if (!user) {
@@ -720,14 +720,14 @@ export class AuthService {
   }
 
   async completeFirstTimePasswordSetup(params: {
-    role: 'conductor' | 'trustee';
+    role: 'conductor' | 'trustee' | 'setter';
     identifier: string;
     setupCode: string;
     newPassword: string;
     confirmPassword: string;
     ipAddress: string;
     now?: Date;
-  }): Promise<{ username: string; role: 'conductor' | 'trustee' }> {
+  }): Promise<{ username: string; role: 'conductor' | 'trustee' | 'setter' }> {
     if (params.newPassword !== params.confirmPassword) {
       throw Object.assign(new Error('Password and confirmation do not match.'), { statusCode: 400 });
     }
@@ -736,9 +736,19 @@ export class AuthService {
     }
 
     const trimmedId = params.identifier.trim();
-    const user = this.db
+    let user = this.db
       .prepare('SELECT * FROM users WHERE username = ? AND role = ?')
       .get(trimmedId, params.role) as UserRow | undefined;
+
+    if (!user && params.role === 'setter') {
+      user = this.db
+        .prepare(
+          `SELECT u.* FROM users u
+           JOIN question_setters qs ON qs.user_id = u.id
+           WHERE UPPER(qs.setter_code) = UPPER(?) AND u.role = 'setter'`
+        )
+        .get(trimmedId) as UserRow | undefined;
+    }
 
     if (!user || user.status !== 'active') {
       this.audit.record({
@@ -759,6 +769,15 @@ export class AuthService {
         .get(user.id) as { id: string; status: string } | undefined;
       if (!trustee || trustee.status !== 'active') {
         throw Object.assign(new Error('Trustee authorization is suspended or unregistered.'), { statusCode: 403 });
+      }
+    }
+
+    if (params.role === 'setter') {
+      const setter = this.db
+        .prepare('SELECT id, status FROM question_setters WHERE user_id = ?')
+        .get(user.id) as { id: string; status: string } | undefined;
+      if (!setter || setter.status !== 'active') {
+        throw Object.assign(new Error('Question setter account is suspended or unregistered.'), { statusCode: 403 });
       }
     }
 
@@ -1011,6 +1030,214 @@ export class AuthService {
       email: params.email.trim().toLowerCase(),
       mfaSecret: totpSetup.base32Secret,
       otpauthUri: totpSetup.otpauthUri,
+    };
+  }
+
+  async requestStudentPasswordReset(params: { identifier: string; ipAddress: string }) {
+    const user = this.findUserForRoleLogin(params.identifier, 'student');
+    if (!user || user.status === 'suspended') {
+      this.audit.record({
+        actorRole: 'student',
+        action: 'student.password_reset_request',
+        result: 'failure',
+        metadata: { reason: 'unknown_or_suspended', ip: params.ipAddress },
+      });
+      throw Object.assign(new Error('No active student account matches that identifier.'), { statusCode: 404 });
+    }
+
+    const challenge = await this.otpService.issueChallenge({
+      userId: user.id,
+      actorRole: 'student',
+      phoneE164: user.phone_e164,
+      purpose: 'password_reset',
+      requestIp: params.ipAddress,
+    });
+
+    this.audit.record({
+      actorUserId: user.id,
+      actorRole: 'student',
+      centreId: user.centre_id,
+      action: 'student.password_reset_otp_sent',
+      result: 'success',
+      metadata: { challengeId: challenge.challengeId, ip: params.ipAddress },
+    });
+
+    return {
+      challengeId: challenge.challengeId,
+      expiresAt: challenge.expiresAt,
+      resendAvailableAt: challenge.resendAvailableAt,
+      maskedPhone: maskPhone(user.phone_e164),
+      delivery: challenge.delivery,
+    };
+  }
+
+  async completeStudentPasswordReset(params: {
+    identifier: string;
+    challengeId: string;
+    otpCode: string;
+    newPassword: string;
+    confirmPassword: string;
+    ipAddress: string;
+  }) {
+    if (params.newPassword !== params.confirmPassword) {
+      throw Object.assign(new Error('Password and confirmation do not match.'), { statusCode: 400 });
+    }
+    if (params.newPassword.length < 10) {
+      throw Object.assign(new Error('Password must be at least 10 characters long.'), { statusCode: 400 });
+    }
+
+    const user = this.findUserForRoleLogin(params.identifier, 'student');
+    if (!user || user.status === 'suspended') {
+      throw Object.assign(new Error('Student account not found or suspended.'), { statusCode: 404 });
+    }
+
+    this.otpService.verifyChallenge({
+      challengeId: params.challengeId,
+      userId: user.id,
+      actorRole: 'student',
+      purpose: 'password_reset',
+      otpCode: params.otpCode,
+    });
+
+    const passwordHash = await hashPassword(params.newPassword);
+    const nowIso = new Date().toISOString();
+
+    runInTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `UPDATE users
+           SET password_hash = ?, password_setup_required = 0,
+               failed_login_attempts = 0, locked_until = NULL, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(passwordHash, nowIso, user.id);
+      this.db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(nowIso, user.id);
+
+      this.audit.record({
+        actorUserId: user.id,
+        actorRole: 'student',
+        centreId: user.centre_id,
+        action: 'student.password_reset',
+        result: 'success',
+        metadata: { ip: params.ipAddress },
+      });
+    });
+
+    return { reset: true, username: user.username };
+  }
+
+  async changeOwnPassword(params: {
+    userId: string;
+    currentSessionId: string;
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+    ipAddress: string;
+  }) {
+    if (params.newPassword !== params.confirmPassword) {
+      throw Object.assign(new Error('Password and confirmation do not match.'), { statusCode: 400 });
+    }
+    if (params.newPassword.length < 10) {
+      throw Object.assign(new Error('New password must be at least 10 characters long.'), { statusCode: 400 });
+    }
+
+    const user = this.db.prepare('SELECT * FROM users WHERE id = ?').get(params.userId) as UserRow | undefined;
+    if (!user) {
+      throw Object.assign(new Error('User not found.'), { statusCode: 404 });
+    }
+
+    const ok = await verifyPassword(user.password_hash, params.currentPassword);
+    if (!ok) {
+      this.audit.record({
+        actorUserId: user.id,
+        actorRole: user.role,
+        action: 'auth.password_change',
+        result: 'failure',
+        metadata: { reason: 'invalid_current_password', ip: params.ipAddress },
+      });
+      throw Object.assign(new Error('Current password is incorrect.'), { statusCode: 401 });
+    }
+
+    const nextHash = await hashPassword(params.newPassword);
+    const nowIso = new Date().toISOString();
+    runInTransaction(this.db, () => {
+      this.db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(nextHash, nowIso, user.id);
+      this.db
+        .prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id != ? AND revoked_at IS NULL')
+        .run(nowIso, user.id, params.currentSessionId);
+      this.audit.record({
+        actorUserId: user.id,
+        actorRole: user.role,
+        centreId: user.centre_id,
+        action: 'auth.password_changed',
+        result: 'success',
+        metadata: { ip: params.ipAddress },
+      });
+    });
+
+    return { changed: true };
+  }
+
+  getUserProfile(userId: string) {
+    const row = this.db
+      .prepare(
+        `SELECT u.id, u.role, u.username, u.full_name, u.email, u.phone_e164, u.phone_verified,
+                u.mfa_enabled, u.centre_id, u.status, u.created_at, u.updated_at,
+                c.code as centre_code, c.name as centre_name,
+                sp.registration_number,
+                qs.setter_code, qs.subject_specialty,
+                t.slot_number as trustee_slot
+         FROM users u
+         LEFT JOIN centres c ON c.id = u.centre_id
+         LEFT JOIN student_profiles sp ON sp.user_id = u.id
+         LEFT JOIN question_setters qs ON qs.user_id = u.id
+         LEFT JOIN trustees t ON t.user_id = u.id
+         WHERE u.id = ?`
+      )
+      .get(userId) as
+      | {
+          id: string;
+          role: UserRole;
+          username: string;
+          full_name: string;
+          email: string | null;
+          phone_e164: string;
+          phone_verified: number;
+          mfa_enabled: number;
+          centre_id: string | null;
+          status: string;
+          created_at: string;
+          updated_at: string;
+          centre_code: string | null;
+          centre_name: string | null;
+          registration_number: string | null;
+          setter_code: string | null;
+          subject_specialty: string | null;
+          trustee_slot: number | null;
+        }
+      | undefined;
+
+    if (!row) {
+      throw Object.assign(new Error('Profile not found.'), { statusCode: 404 });
+    }
+
+    return {
+      userId: row.id,
+      role: row.role,
+      username: row.username,
+      fullName: row.full_name,
+      email: row.email,
+      maskedPhone: maskPhone(row.phone_e164),
+      phoneVerified: row.phone_verified === 1,
+      mfaEnabled: row.mfa_enabled === 1,
+      status: row.status,
+      centre: row.centre_id ? { id: row.centre_id, code: row.centre_code, name: row.centre_name } : null,
+      registrationNumber: row.registration_number,
+      setterCode: row.setter_code,
+      subjectSpecialty: row.subject_specialty,
+      trusteeSlot: row.trustee_slot,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
     };
   }
 }

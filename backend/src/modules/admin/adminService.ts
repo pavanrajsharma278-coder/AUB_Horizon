@@ -33,7 +33,7 @@ export class AdminService {
 
     const trustees = this.db
       .prepare(
-        `SELECT t.id, t.slot_number, t.status as trustee_status, u.username, u.full_name, u.status as user_status, u.mfa_enabled
+        `SELECT t.id, t.user_id, t.slot_number, t.status as trustee_status, u.username, u.full_name, u.status as user_status, u.mfa_enabled, u.password_setup_required
          FROM trustees t
          JOIN users u ON u.id = t.user_id
          ORDER BY t.slot_number ASC`
@@ -93,7 +93,7 @@ export class AdminService {
 
     const conductors = this.db
       .prepare(
-        `SELECT u.id, u.username, u.full_name, u.phone_e164, u.centre_id, u.status, c.code as centre_code, c.name as centre_name
+        `SELECT u.id, u.username, u.full_name, u.phone_e164, u.centre_id, u.status, u.password_setup_required, c.code as centre_code, c.name as centre_name
          FROM users u
          LEFT JOIN centres c ON c.id = u.centre_id
          WHERE u.role = 'conductor'
@@ -279,10 +279,10 @@ export class AdminService {
 
   issueUserSetupCode(params: { targetUserId: string; actorUserId: string; ttlMinutes?: number }) {
     const user = this.db
-      .prepare("SELECT id, role FROM users WHERE id = ? AND role IN ('conductor', 'trustee')")
-      .get(params.targetUserId) as { id: string; role: 'conductor' | 'trustee' } | undefined;
+      .prepare("SELECT id, role FROM users WHERE id = ? AND role IN ('conductor', 'trustee', 'setter')")
+      .get(params.targetUserId) as { id: string; role: 'conductor' | 'trustee' | 'setter' } | undefined;
     if (!user) {
-      throw Object.assign(new Error('Target conductor or trustee account not found.'), { statusCode: 404 });
+      throw Object.assign(new Error('Target conductor, trustee, or setter account not found.'), { statusCode: 404 });
     }
     return this.authService.issuePasswordSetupToken({
       userId: user.id,
@@ -405,5 +405,56 @@ export class AdminService {
       createdByUserId: params.actorUserId,
       createdByRole: 'admin',
     });
+  }
+
+  getReportsSummary() {
+    const examSummaries = this.db
+      .prepare(
+        `SELECT e.id, e.exam_code, e.title, e.subject_name, e.status,
+                e.scheduled_start, e.scheduled_end, e.duration_minutes,
+                (SELECT COUNT(*) FROM student_exam_assignments sea WHERE sea.exam_id = e.id) as assigned_students,
+                (SELECT COUNT(*) FROM student_exam_assignments sea WHERE sea.exam_id = e.id AND sea.attendance_status = 'present') as present_students,
+                (SELECT COUNT(*) FROM exam_submissions es WHERE es.exam_id = e.id) as submitted_count,
+                (SELECT COUNT(*) FROM exam_submissions es WHERE es.exam_id = e.id AND es.submission_mode = 'auto_expired') as auto_submitted_count,
+                (SELECT pv.lifecycle_state FROM paper_versions pv JOIN question_papers qp ON qp.id = pv.paper_id WHERE qp.exam_id = e.id AND pv.is_current = 1) as paper_lifecycle_state
+         FROM examinations e
+         ORDER BY e.scheduled_start DESC`
+      )
+      .all();
+
+    const incidentSummary = this.db
+      .prepare(
+        `SELECT severity, COUNT(*) as count
+         FROM security_incidents
+         GROUP BY severity`
+      )
+      .all();
+
+    const offlineSummary = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) as total_authorizations,
+           SUM(CASE WHEN revoked_at IS NULL AND used_at IS NOT NULL THEN 1 ELSE 0 END) as consumed_count,
+           SUM(CASE WHEN revoked_at IS NOT NULL THEN 1 ELSE 0 END) as revoked_count
+         FROM offline_release_authorizations`
+      )
+      .get();
+
+    const setters = this.db
+      .prepare(
+        `SELECT u.id as user_id, qs.id as setter_id, qs.setter_code, u.username, u.full_name, u.password_setup_required, qs.status
+         FROM question_setters qs
+         JOIN users u ON u.id = qs.user_id
+         ORDER BY qs.setter_code ASC`
+      )
+      .all();
+
+    return {
+      generatedAt: new Date().toISOString(),
+      examSummaries,
+      incidentSummary,
+      offlineSummary,
+      settersCount: setters.length,
+    };
   }
 }

@@ -76,6 +76,85 @@ export function applyMigrations(db: DatabaseSync): void {
     db.exec('ALTER TABLE users ADD COLUMN password_setup_required INTEGER NOT NULL DEFAULT 0;');
   }
 
+  const subCols = db.prepare('PRAGMA table_info(exam_submissions)').all() as Array<{ name: string }>;
+  const subColNames = new Set(subCols.map((c) => c.name));
+  if (!subColNames.has('submission_mode')) {
+    db.exec("ALTER TABLE exam_submissions ADD COLUMN submission_mode TEXT NOT NULL DEFAULT 'manual';");
+  }
+  if (!subColNames.has('receipt_sha256')) {
+    db.exec("ALTER TABLE exam_submissions ADD COLUMN receipt_sha256 TEXT NOT NULL DEFAULT '';");
+  }
+
+  // Upgrade password_setup_tokens CHECK constraint if 'setter' role is not yet permitted
+  const setupTokensDdl = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'password_setup_tokens'")
+    .get() as { sql: string } | undefined;
+  if (setupTokensDdl && !setupTokensDdl.sql.includes("'setter'")) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      runInTransaction(db, () => {
+        db.exec(`
+          CREATE TABLE password_setup_tokens_migrated (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            role TEXT NOT NULL CHECK (role IN ('conductor', 'trustee', 'admin', 'setter')),
+            token_hash TEXT NOT NULL UNIQUE,
+            expires_at TEXT NOT NULL,
+            used_at TEXT,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 5,
+            issued_by TEXT,
+            created_at TEXT NOT NULL
+          );
+          INSERT INTO password_setup_tokens_migrated
+          SELECT id, user_id, role, token_hash, expires_at, used_at, failed_attempts, max_attempts, issued_by, created_at
+          FROM password_setup_tokens;
+          DROP TABLE password_setup_tokens;
+          ALTER TABLE password_setup_tokens_migrated RENAME TO password_setup_tokens;
+          CREATE INDEX IF NOT EXISTS idx_setup_tokens_user_role ON password_setup_tokens(user_id, role, created_at);
+        `);
+      });
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  // Upgrade otp_challenges CHECK constraint if 'password_reset' is not yet permitted
+  const otpDdl = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'otp_challenges'")
+    .get() as { sql: string } | undefined;
+  if (otpDdl && !otpDdl.sql.includes("'password_reset'")) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      runInTransaction(db, () => {
+        db.exec(`
+          CREATE TABLE otp_challenges_migrated (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            phone_e164 TEXT NOT NULL,
+            purpose TEXT NOT NULL CHECK (purpose IN ('login', 'trustee_vote', 'admin_action', 'password_reset', 'registration')),
+            otp_hash TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 5,
+            expires_at TEXT NOT NULL,
+            resend_after TEXT NOT NULL,
+            consumed_at TEXT,
+            request_ip TEXT NOT NULL,
+            created_at TEXT NOT NULL
+          );
+          INSERT INTO otp_challenges_migrated
+          SELECT id, user_id, phone_e164, purpose, otp_hash, attempts, max_attempts, expires_at, resend_after, consumed_at, request_ip, created_at
+          FROM otp_challenges;
+          DROP TABLE otp_challenges;
+          ALTER TABLE otp_challenges_migrated RENAME TO otp_challenges;
+          CREATE INDEX IF NOT EXISTS idx_otp_user_purpose ON otp_challenges(user_id, purpose, created_at);
+        `);
+      });
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
   // Upgrade existing users table CHECK constraint if 'setter' role is not yet permitted
   const usersDdl = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")

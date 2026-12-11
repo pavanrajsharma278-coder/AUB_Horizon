@@ -25,8 +25,19 @@ const integrityInterval = setInterval(() => {
 }, 60_000);
 integrityInterval.unref();
 
+// Periodic server-authoritative automatic submission for expired student exam drafts (every 15s)
+const autoSubmitInterval = setInterval(() => {
+  try {
+    services.studentService.autoSubmitExpiredDrafts();
+  } catch (err) {
+    console.error('[AUTO-SUBMIT MONITOR ERROR]', (err as Error).message);
+  }
+}, 15_000);
+autoSubmitInterval.unref();
+
 process.on('SIGINT', () => {
   clearInterval(integrityInterval);
+  clearInterval(autoSubmitInterval);
   server.close(() => {
     db.close();
     process.exit(0);

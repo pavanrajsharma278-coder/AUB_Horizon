@@ -165,7 +165,7 @@ CREATE TABLE IF NOT EXISTS otp_challenges (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   phone_e164 TEXT NOT NULL,
-  purpose TEXT NOT NULL CHECK (purpose IN ('login', 'trustee_vote', 'admin_action')),
+  purpose TEXT NOT NULL CHECK (purpose IN ('login', 'trustee_vote', 'admin_action', 'password_reset', 'registration')),
   otp_hash TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 5,
@@ -207,15 +207,44 @@ CREATE TABLE IF NOT EXISTS exam_access_tokens (
   watermark_tag TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS exam_drafts (
+  id TEXT PRIMARY KEY,
+  student_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  exam_id TEXT NOT NULL REFERENCES examinations(id) ON DELETE CASCADE,
+  centre_id TEXT NOT NULL REFERENCES centres(id) ON DELETE RESTRICT,
+  paper_version_id TEXT NOT NULL REFERENCES paper_versions(id) ON DELETE RESTRICT,
+  started_at TEXT NOT NULL,
+  server_deadline_at TEXT NOT NULL,
+  answers_json TEXT NOT NULL DEFAULT '{}',
+  marked_for_review_json TEXT NOT NULL DEFAULT '[]',
+  current_question_index INTEGER NOT NULL DEFAULT 0,
+  last_saved_at TEXT NOT NULL,
+  UNIQUE(student_user_id, exam_id)
+);
+
 CREATE TABLE IF NOT EXISTS exam_submissions (
   id TEXT PRIMARY KEY,
   student_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   exam_id TEXT NOT NULL REFERENCES examinations(id) ON DELETE CASCADE,
   centre_id TEXT NOT NULL REFERENCES centres(id) ON DELETE RESTRICT,
   answers_json TEXT NOT NULL,
+  submission_mode TEXT NOT NULL DEFAULT 'manual' CHECK (submission_mode IN ('manual', 'auto_expired')),
+  receipt_sha256 TEXT NOT NULL DEFAULT '',
   submitted_at TEXT NOT NULL,
   UNIQUE(student_user_id, exam_id)
 );
+
+CREATE TRIGGER IF NOT EXISTS prevent_exam_submission_update
+BEFORE UPDATE ON exam_submissions
+BEGIN
+  SELECT RAISE(ABORT, 'exam_submissions records are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS prevent_exam_submission_delete
+BEFORE DELETE ON exam_submissions
+BEGIN
+  SELECT RAISE(ABORT, 'exam_submissions records cannot be deleted');
+END;
 
 CREATE TABLE IF NOT EXISTS suspicious_reports (
   id TEXT PRIMARY KEY,
@@ -347,7 +376,7 @@ CREATE TABLE IF NOT EXISTS security_notifications (
 CREATE TABLE IF NOT EXISTS password_setup_tokens (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role TEXT NOT NULL CHECK (role IN ('conductor', 'trustee', 'admin')),
+  role TEXT NOT NULL CHECK (role IN ('conductor', 'trustee', 'admin', 'setter')),
   token_hash TEXT NOT NULL UNIQUE,
   expires_at TEXT NOT NULL,
   used_at TEXT,
@@ -489,3 +518,5 @@ CREATE INDEX IF NOT EXISTS idx_qbank_topic_status ON question_bank(topic_id, app
 CREATE INDEX IF NOT EXISTS idx_qbank_setter ON question_bank(setter_id, approval_status);
 CREATE INDEX IF NOT EXISTS idx_offline_auth_centre_exam ON offline_release_authorizations(centre_id, exam_id, revoked_at);
 CREATE INDEX IF NOT EXISTS idx_offline_sync_centre ON offline_audit_sync(centre_id, sync_status);
+CREATE INDEX IF NOT EXISTS idx_exam_drafts_deadline ON exam_drafts(server_deadline_at, exam_id);
+CREATE INDEX IF NOT EXISTS idx_exam_submissions_student ON exam_submissions(student_user_id, submitted_at);

@@ -388,6 +388,69 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
   );
 
   app.post(
+    '/api/auth/setter/setup-password',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const body = z
+        .object({
+          setterId: z.string().min(2).max(60),
+          setupCode: z.string().min(6).max(128),
+          newPassword: z.string().min(10).max(128),
+          confirmPassword: z.string().min(10).max(128),
+        })
+        .parse(req.body);
+
+      const activated = await authService.completeFirstTimePasswordSetup({
+        role: 'setter',
+        identifier: body.setterId,
+        setupCode: body.setupCode,
+        newPassword: body.newPassword,
+        confirmPassword: body.confirmPassword,
+        ipAddress: req.ip ?? 'unknown',
+      });
+      res.json({ activated: true, ...activated });
+    })
+  );
+
+  app.post(
+    '/api/auth/student/forgot-password',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const body = z.object({ identifier: z.string().min(3).max(60) }).parse(req.body);
+      const challenge = await authService.requestStudentPasswordReset({
+        identifier: body.identifier,
+        ipAddress: req.ip ?? 'unknown',
+      });
+      res.json(challenge);
+    })
+  );
+
+  app.post(
+    '/api/auth/student/reset-password',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const body = z
+        .object({
+          identifier: z.string().min(3).max(60),
+          challengeId: z.string().uuid(),
+          otpCode: z.string().regex(/^\d{6}$/),
+          newPassword: z.string().min(10).max(128),
+          confirmPassword: z.string().min(10).max(128),
+        })
+        .parse(req.body);
+      const outcome = await authService.completeStudentPasswordReset({
+        identifier: body.identifier,
+        challengeId: body.challengeId,
+        otpCode: body.otpCode,
+        newPassword: body.newPassword,
+        confirmPassword: body.confirmPassword,
+        ipAddress: req.ip ?? 'unknown',
+      });
+      res.json(outcome);
+    })
+  );
+
+  app.post(
     '/api/auth/trustee/login',
     authLimiter,
     asyncHandler(async (req, res) => {
@@ -567,6 +630,81 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
     });
   });
 
+  app.get('/api/auth/profile', requireAuth, (req, res) => {
+    res.json(authService.getUserProfile(req.auth!.userId));
+  });
+
+  app.post(
+    '/api/auth/change-password',
+    requireAuth,
+    requireCsrf,
+    asyncHandler(async (req, res) => {
+      const body = z
+        .object({
+          currentPassword: z.string().min(1).max(128),
+          newPassword: z.string().min(10).max(128),
+          confirmPassword: z.string().min(10).max(128),
+        })
+        .parse(req.body);
+      const outcome = await authService.changeOwnPassword({
+        userId: req.auth!.userId,
+        currentSessionId: req.auth!.sessionId,
+        currentPassword: body.currentPassword,
+        newPassword: body.newPassword,
+        confirmPassword: body.confirmPassword,
+        ipAddress: req.ip ?? 'unknown',
+      });
+      res.json(outcome);
+    })
+  );
+
+  app.get('/api/notifications', requireAuth, (req, res) => {
+    const role = req.auth!.role;
+    if (role === 'admin') {
+      res.json({ notifications: notificationService.listNotifications(40) });
+      return;
+    }
+    if (role === 'trustee') {
+      res.json({
+        notifications: db
+          .prepare(
+            `SELECT * FROM security_notifications
+             WHERE recipient_role IN ('trustee', 'all-active-trustees') OR recipient_ref = 'all-active-trustees'
+             ORDER BY created_at DESC LIMIT 40`
+          )
+          .all(),
+      });
+      return;
+    }
+    if (role === 'conductor' && req.auth!.centreId) {
+      const logs = db
+        .prepare(
+          `SELECT event_id as id, timestamp as created_at, action as summary, result, severity
+           FROM (
+             SELECT event_id, timestamp, action, result,
+                    CASE WHEN result = 'denied' THEN 'HIGH' ELSE 'MEDIUM' END as severity
+             FROM audit_logs
+             WHERE centre_id = ? AND result IN ('denied', 'failure')
+             ORDER BY id DESC LIMIT 20
+           )`
+        )
+        .all(req.auth!.centreId);
+      res.json({ notifications: logs });
+      return;
+    }
+    res.json({ notifications: [] });
+  });
+
+  app.post('/api/notifications/:id/ack', requireAuth, requireRole('admin', 'trustee'), requireCsrf, (req, res) => {
+    const id = z.string().uuid().parse(req.params.id);
+    const nowIso = new Date().toISOString();
+    db.prepare('UPDATE security_notifications SET acknowledged_at = COALESCE(acknowledged_at, ?) WHERE id = ?').run(
+      nowIso,
+      id
+    );
+    res.json({ acknowledged: true, acknowledgedAt: nowIso });
+  });
+
   app.post('/api/auth/logout', requireAuth, requireCsrf, (req, res) => {
     authService.revokeSession(req.auth!.sessionId, req.auth!.userId, req.auth!.role);
     clearSessionCookie(res, config);
@@ -653,6 +791,44 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
       });
       res.json(paper);
     })
+  );
+
+  app.put(
+    '/api/student/exams/:examId/draft',
+    requireAuth,
+    requireRole('student'),
+    requireOtpVerified,
+    requireCsrf,
+    (req, res) => {
+      const examId = z.string().uuid().parse(req.params.examId);
+      const body = z
+        .object({
+          answers: z.record(z.string().max(100), z.string().max(5000)),
+          markedForReview: z.array(z.string().max(100)).max(200).optional(),
+          currentQuestionIndex: z.number().int().min(0).max(500).optional(),
+        })
+        .parse(req.body);
+      const saved = studentService.saveDraft({
+        studentUserId: req.auth!.userId,
+        centreId: req.auth!.centreId,
+        otpVerified: req.auth!.otpVerified,
+        examId,
+        answers: body.answers,
+        markedForReview: body.markedForReview,
+        currentQuestionIndex: body.currentQuestionIndex,
+      });
+      res.json(saved);
+    }
+  );
+
+  app.get(
+    '/api/student/history',
+    requireAuth,
+    requireRole('student'),
+    requireOtpVerified,
+    (req, res) => {
+      res.json({ history: studentService.getSubmissionHistory(req.auth!.userId) });
+    }
   );
 
   app.post(
@@ -790,6 +966,10 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
     res.json(adminService.getDashboardOverview());
   });
 
+  app.get('/api/admin/reports', requireAuth, requireRole('admin'), requireMfaVerified, (_req, res) => {
+    res.json(adminService.getReportsSummary());
+  });
+
   app.get('/api/admin/audit-logs', requireAuth, requireRole('admin'), requireMfaVerified, (req, res) => {
     const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 50)));
     const logs = audit.listRecent(limit, 0);
@@ -823,11 +1003,12 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
   app.get('/api/admin/centres', requireAuth, requireRole('admin'), requireMfaVerified, (req, res) => {
     const mode = req.query.connectivityMode as 'ONLINE' | 'OFFLINE_CAPABLE' | undefined;
     const status = req.query.status as 'active' | 'suspended' | undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
     const limit = req.query.limit ? Number(req.query.limit) : 100;
     const offset = req.query.offset ? Number(req.query.offset) : 0;
     res.json({
       summary: centreManagementService.getDeploymentSummary(),
-      centres: centreManagementService.listCentres({ connectivityMode: mode, status, limit, offset }),
+      centres: centreManagementService.listCentres({ connectivityMode: mode, status, search, limit, offset }),
     });
   });
 
@@ -1360,7 +1541,7 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
           fullName: z.string().min(2).max(120),
           email: z.string().email().optional(),
           phone: z.string().min(8).max(20),
-          password: z.string().min(10).max(128),
+          password: z.string().min(10).max(128).optional(),
           setterCode: z.string().min(3).max(30),
           subjectSpecialty: z.string().min(2).max(120),
         })
@@ -1376,6 +1557,15 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
         actorUserId: req.auth!.userId,
         actorRole: req.auth!.role,
       });
+      if (created.pendingSetup) {
+        const issued = authService.issuePasswordSetupToken({
+          userId: created.userId,
+          role: 'setter',
+          issuedBy: req.auth!.userId,
+        });
+        res.status(201).json({ ...created, setupCode: issued.setupCode, setupExpiresAt: issued.expiresAt });
+        return;
+      }
       res.status(201).json(created);
     })
   );
@@ -1402,9 +1592,10 @@ export function createApp(services: AppServices, options: CreateAppOptions = {})
   app.get('/api/admin/questions', requireAuth, requireRole('admin'), requireMfaVerified, (req, res) => {
     const status = req.query.status as 'submitted' | 'approved' | 'rejected' | 'archived' | undefined;
     const topicId = typeof req.query.topicId === 'string' ? z.string().uuid().parse(req.query.topicId) : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
     const limit = req.query.limit ? Number(req.query.limit) : 100;
     const offset = req.query.offset ? Number(req.query.offset) : 0;
-    res.json({ questions: questionBankService.listQuestionsForAdmin({ status, topicId, limit, offset }) });
+    res.json({ questions: questionBankService.listQuestionsForAdmin({ status, topicId, search, limit, offset }) });
   });
 
   app.post(

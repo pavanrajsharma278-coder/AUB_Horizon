@@ -10,6 +10,7 @@
     "start": "node backend/dist/server.js",
     "migrate": "npm --workspace=backend run migrate",
     "seed": "npm --workspace=backend run seed",
+    "seed:demo": "npm --workspace=backend run seed:demo",
     "test": "npm --workspace=backend test"
   },
   "workspaces": [

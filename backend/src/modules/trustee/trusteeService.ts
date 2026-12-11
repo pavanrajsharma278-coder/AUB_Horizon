@@ -322,7 +322,7 @@ export class TrusteeService {
               paperVersionId: reqRow.paper_version_id,
               paperSha256: reqRow.paper_sha256,
               sessionIdentifier: reqRow.session_identifier,
-              approveCount: tally.approveCount,
+              requiredApprovals: reqRow.required_approvals,
               authorizedAt,
             },
             this.config.ed25519PrivateKeyB64
@@ -531,7 +531,7 @@ export class TrusteeService {
         paperVersionId: latestReq.paper_version_id,
         paperSha256: latestReq.paper_sha256,
         sessionIdentifier: latestReq.session_identifier,
-        approveCount: tally.approveCount,
+        requiredApprovals: latestReq.required_approvals,
         authorizedAt: latestReq.authorized_at,
       },
       latestReq.ed25519_release_signature,

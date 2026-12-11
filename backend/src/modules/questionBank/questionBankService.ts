@@ -212,13 +212,17 @@ export class QuestionBankService {
     fullName: string;
     email?: string;
     phoneE164: string;
-    password: string;
+    password?: string;
     setterCode: string;
     subjectSpecialty: string;
     actorUserId: string;
     actorRole: string;
   }) {
-    const passwordHash = await hashPassword(params.password);
+    if (params.password !== undefined && params.password.length < 10) {
+      throw Object.assign(new Error('Password must be at least 10 characters long.'), { statusCode: 400 });
+    }
+    const pendingSetup = params.password === undefined;
+    const passwordHash = pendingSetup ? '!PENDING_SETUP!' : await hashPassword(params.password!);
     const now = new Date().toISOString();
     const userId = crypto.randomUUID();
     const setterId = crypto.randomUUID();
@@ -238,7 +242,7 @@ export class QuestionBankService {
           `INSERT INTO users (
             id, role, username, full_name, email, phone_e164, phone_verified,
             password_hash, password_setup_required, mfa_enabled, centre_id, status, created_at, updated_at
-          ) VALUES (?, 'setter', ?, ?, ?, ?, 1, ?, 0, 0, NULL, 'active', ?, ?)`
+          ) VALUES (?, 'setter', ?, ?, ?, ?, 1, ?, ?, 0, NULL, 'active', ?, ?)`
         )
         .run(
           userId,
@@ -247,6 +251,7 @@ export class QuestionBankService {
           params.email?.trim() ?? null,
           params.phoneE164.trim(),
           passwordHash,
+          pendingSetup ? 1 : 0,
           now,
           now
         );
@@ -264,7 +269,7 @@ export class QuestionBankService {
       actorRole: params.actorRole,
       action: 'admin.setter.created',
       result: 'success',
-      metadata: { setterId, setterCode: code, username: params.username.trim() },
+      metadata: { setterId, setterCode: code, username: params.username.trim(), pendingSetup },
     });
 
     return {
@@ -273,6 +278,7 @@ export class QuestionBankService {
       setterCode: code,
       username: params.username.trim(),
       maxSubmissions: MAX_SUBMISSIONS_PER_SETTER,
+      pendingSetup,
     };
   }
 
@@ -310,7 +316,7 @@ export class QuestionBankService {
       .prepare(
         `SELECT qs.id as setter_id, qs.user_id, qs.setter_code, qs.subject_specialty,
                 qs.max_submissions, qs.status, qs.created_at,
-                u.username, u.full_name,
+                u.username, u.full_name, u.password_setup_required,
                 COUNT(qb.id) as total_submissions,
                 SUM(CASE WHEN qb.approval_status = 'submitted' THEN 1 ELSE 0 END) as submitted_count,
                 SUM(CASE WHEN qb.approval_status = 'approved' THEN 1 ELSE 0 END) as approved_count,
@@ -632,7 +638,13 @@ export class QuestionBankService {
     return { setter, questions };
   }
 
-  listQuestionsForAdmin(filters?: { status?: QuestionApprovalStatus; topicId?: string; limit?: number; offset?: number }) {
+  listQuestionsForAdmin(filters?: {
+    status?: QuestionApprovalStatus;
+    topicId?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) {
     const clauses: string[] = [];
     const args: Array<string | number> = [];
     if (filters?.status) {
@@ -642,6 +654,11 @@ export class QuestionBankService {
     if (filters?.topicId) {
       clauses.push('qb.topic_id = ?');
       args.push(filters.topicId);
+    }
+    if (filters?.search && filters.search.trim()) {
+      const term = `%${filters.search.trim()}%`;
+      clauses.push('(qb.question_code LIKE ? OR qb.question_text LIKE ? OR qs.setter_code LIKE ?)');
+      args.push(term, term, term);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.min(Math.max(filters?.limit ?? 100, 1), 500);
